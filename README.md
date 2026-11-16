@@ -526,7 +526,7 @@ commit-message bullet (`commitMessage`). Turning the guard off brings the text b
 | `subagents` | `false` skips injection at `SubagentStart`. Guards still apply inside sub-agents. |
 | `mode` | `extend`: the default ruleset, then `files`. `replace`: only `files`. |
 | `files` | Markdown rule files, injected in order. Absolute or `~/` paths. |
-| `disable` | default section ids to drop (`extend` only): `ask`, `prove`, `verify`, `no-fallbacks`, `no-narrowing`, `root-cause`, `reuse`, `plan`, `command-output`, `sub-agents`, `commits`, `write-it-down` |
+| `disable` | default section ids to drop (`extend` only): `ask`, `prove`, `verify`, `no-fallbacks`, `no-narrowing`, `root-cause`, `reuse`, `plan`, `command-output`, `sub-agents`, `commits`, `pull-requests`, `write-it-down` |
 
 If a configured file is missing, unreadable, or empty, a `disable` id is unknown, or the total
 exceeds Claude Code's 10,000-character limit for hook output, **nothing** is injected and the user
