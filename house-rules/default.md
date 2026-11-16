@@ -101,6 +101,19 @@ AGENTS.md can override a rule by saying so explicitly.
 <!-- enforced-by: commitMessage -->
 - Don't paste commands into commit messages.
 
+## Pull requests and commit messages
+<!-- id: pull-requests -->
+- Read the repo's CONTRIBUTING, PR template, and AI policy first. They win; a template sets the
+  structure.
+- A PR body opens with why (the problem, 1–3 sentences), then what is true after it merges. A few
+  sentences.
+- Leave out commit lists, per-file narration, how the work went, justifications, "tests pass",
+  branch state, to-dos, and attribution lines.
+- Add a section only when it applies: a reproduction, before/after numbers, breaking changes,
+  merge order, unusual testing (what was and wasn't tested), `Closes #N`.
+- Title: imperative, about the outcome, under ~70 characters.
+- Commit subject under 72 characters; detail goes in a body after a blank line, only if needed.
+
 ## Write it down
 <!-- id: write-it-down -->
 - When behaviour changes, update the docs, the README, and the relevant CLAUDE.md / AGENTS.md in
