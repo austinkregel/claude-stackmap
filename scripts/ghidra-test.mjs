@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Ghidra adapter suite: the export reader, the SQLite index built from it, and the staleness check
- * against a Ghidra project. Every fixture is written here as JSON and a directory layout — no Ghidra,
+ * Ghidra adapter suite: the export reader, the SQLite index built from it, each function's normalized
+ * hash, note stamps on functions and their drift, and the staleness check against a Ghidra project. Every fixture is written here as JSON and a directory layout — no Ghidra,
  * and no real project. Needs `npm run build`.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -112,8 +112,8 @@ function exportObject(overrides = {}) {
       { address: "EXTERNAL::0x1", kind: "plate", text: "imported from the loader" },
     ],
     instructions: [
-      ["0x401000", "0x401000", "PUSH EBP", [], []],
-      ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], [["0x402000", "READ"]]],
+      ["0x401000", "0x401000", "PUSH EBP", [], [], []],
+      ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], [["0x402000", "READ", -1]], []],
     ],
     functions: [{
       name: "FUN_00401000", entry: "0x401000", size: 16, body: [["0x401000", "0x40100f"]],
@@ -129,6 +129,51 @@ function exportObject(overrides = {}) {
     ...overrides,
   };
 }
+
+/**
+ * An instruction row as the export script writes one. `numbers` are the numbers that may depend on
+ * placement, as [operand, the text as written, kind, value]; each is found in the text after the last.
+ */
+function insn(address, fn, text, { scalars = [], refs = [], numbers = [] } = {}) {
+  let from = 0;
+  const located = numbers.map(([operand, written, kind, value]) => {
+    const start = text.indexOf(written, from);
+    if (start < 0) throw new Error(`fixture: ${written} is not in ${text}`);
+    from = start + written.length;
+    return [operand, start, written.length, kind, value];
+  });
+  return [address, fn, text, scalars, refs, located];
+}
+
+const hex = (n) => `0x${n.toString(16)}`;
+
+/**
+ * One function's code at `base`, with everything relinking moves given separately from what it does: a
+ * table read by a referenced operand, a branch to its own last instruction, a call, and a push of an
+ * address that only a relocation marks.
+ */
+function codeAt(base, { table = 0x402000, callee = 0x401800, pushed = 0x402100, limit = "0x1a0", scale = "0x4", reg = "ECX", compare = "CMP", local = "-0x8", branch = 6, extra = [] } = {}) {
+  const at = (i) => hex(base + i * 4);
+  const fn = at(0);
+  return [
+    insn(at(0), fn, "PUSH EBP"),
+    insn(at(1), fn, `MOV EAX,dword ptr [${reg}*${scale} + ${hex(table)}]`, {
+      refs: [[hex(table), "READ", 1]], numbers: [[1, scale, "scalar", scale], [1, hex(table), "scalar", hex(table)]],
+    }),
+    insn(at(2), fn, `${compare} EAX,${limit}`, { scalars: [limit] }),
+    insn(at(3), fn, `JZ 0x00${(base + branch * 4).toString(16)}`, { refs: [[at(branch), "CONDITIONAL_JUMP", 0]], numbers: [[0, `0x00${(base + branch * 4).toString(16)}`, "address", at(branch)]] }),
+    insn(at(4), fn, `CALL 0x00${callee.toString(16)}`, { refs: [[hex(callee), "UNCONDITIONAL_CALL", 0]], numbers: [[0, `0x00${callee.toString(16)}`, "address", hex(callee)]] }),
+    insn(at(5), fn, `PUSH ${hex(pushed)}`, { scalars: [hex(pushed)], numbers: [[0, hex(pushed), "scalar", hex(pushed)]] }),
+    insn(at(6), fn, `MOV EAX,dword ptr [EBP + ${local}]`, { refs: [["Stack::0xfffffff8", "READ", 1]] }),
+    ...extra.map((text, i) => insn(at(7 + i), fn, text)),
+  ];
+}
+
+const fnRow = (name, base, source, instructions = 7) => ({
+  name, entry: hex(base), size: instructions * 4, body: [[hex(base), hex(base + instructions * 4 - 1)]], signature: `void ${name}(void)`,
+  calling_convention: "default", noreturn: false, thunk_of: null, source, refs_to: [], callees: [],
+  computed_calls_unresolved: 0, decompile: "ok", pseudocode: `void ${name}(void) { }\n`,
+});
 
 const writeExport = (name, value) => {
   const path = join(sandbox, `${name}.json`);
@@ -225,6 +270,56 @@ try {
     check("the export's own sections are kept in meta", JSON.parse(meta.get("program")).language === "x86:LE:32:default" && JSON.parse(meta.get("counts")).functions === 1);
     check("the index records what it was built from", meta.get("export_path") === path && Number(meta.get("export_size")) === statSync(path).size && meta.get("index_version") === String(INDEX_VERSION));
     db.close();
+  }
+
+  console.log("\n-- each function's normalized hash --");
+  {
+    /** The hash the index gives one function with these instructions. */
+    let n = 0;
+    const hashOf = async (instructions, entry = instructions[0][0]) => {
+      const path = writeExport(`hash${n}`, exportObject({ instructions, functions: [fnRow("f", Number(entry), "USER_DEFINED")] }));
+      const indexPath = join(sandbox, `hash${n++}.sqlite`);
+      await buildIndex(path, indexPath);
+      const db = new DatabaseSync(indexPath, { readOnly: true });
+      const { hash } = db.prepare("SELECT hash FROM functions").get();
+      const tables = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'masked%'").get().n;
+      db.close();
+      return { hash, tables };
+    };
+    const { hash: base, tables } = await hashOf(codeAt(0x401000));
+    check("a function gets a sha256 of its instructions", /^[0-9a-f]{64}$/.test(base ?? ""), String(base));
+    check("…and the masked instructions it is computed from are not kept in the index", tables === 0, String(tables));
+    const hash = async (...args) => (await hashOf(codeAt(...args))).hash;
+    check("the same code at another address has the same hash", await hash(0x509000) === base);
+    check("…and so does code whose table, callee and relocated address moved", await hash(0x401000, { table: 0x777000, callee: 0x655000, pushed: 0x999990 }) === base);
+    check("a changed constant changes the hash", await hash(0x401000, { limit: "0x1a1" }) !== base);
+    check("a changed mnemonic changes it", await hash(0x401000, { compare: "SUB" }) !== base);
+    check("a changed register changes it, in a referenced operand too", await hash(0x401000, { reg: "EDX" }) !== base);
+    check("a changed scale beside a referenced address changes it: only the address itself is masked", await hash(0x401000, { scale: "0x8" }) !== base);
+    check("a changed stack offset changes it: a stack reference doesn't mask", await hash(0x401000, { local: "-0xc" }) !== base);
+    check("a branch to another of the function's own instructions changes it", await hash(0x401000, { branch: 5 }) !== base);
+    check("an added instruction changes it", await hash(0x401000, { extra: ["RET"] }) !== base);
+    check("instructions are hashed in address order, however the export lists them", (await hashOf(codeAt(0x401000).reverse(), "0x401000")).hash === base);
+    // This body runs from 0xfffff8 to 0x1000010, and as text "0x1000000" comes before "0xfffff8".
+    check("…by address, not by text", await hash(0xfffff8) === base);
+    // A displacement whose reference is computed from a register: no scalar is the target itself.
+    const toc = (disp, target) => [insn("0x401000", "0x401000", `LD r3,${disp}(r2)`, { refs: [[target, "READ", 1]], numbers: [[1, disp, "scalar", disp]] })];
+    check("a displacement that isn't the referenced address is masked too", (await hashOf(toc("0x1234", "0x500000"))).hash === (await hashOf(toc("0x1250", "0x50001c"))).hash);
+    check("a function with no instructions has no hash, not the hash of nothing", (await hashOf(codeAt(0x401000).map((r) => [r[0], null, ...r.slice(2)]), "0x401000")).hash === null);
+
+    const broken = (mutate) => {
+      const value = exportObject({ instructions: codeAt(0x401000), functions: [fnRow("f", 0x401000, "USER_DEFINED")] });
+      mutate(value);
+      return buildIndex(writeExport("badnumbers", value), join(sandbox, "badnumbers.sqlite"));
+    };
+    let r = await rejects(() => broken((v) => { v.instructions[3][5][0][1] += 1; }), /instructions\[3\]: .* does not mark a number in "JZ 0x00401018"/);
+    check("a number whose place in the text is wrong is refused, not hashed", r.ok, r.detail);
+    r = await rejects(() => broken((v) => { v.instructions[3][5][0][3] = "register"; }), /instructions\[3\]\[5\]\[\]\[3\]: expected address or scalar, got "register"/);
+    check("a number of an unknown kind is refused", r.ok, r.detail);
+    r = await rejects(() => broken((v) => { v.instructions[3].pop(); }), /instructions\[3\]\[5\]: expected an array/);
+    check("an instruction without its numbers is refused", r.ok, r.detail);
+    r = await rejects(() => broken((v) => { v.functions[0].entry = "0x401004"; }), /instructions are in a function at 0x401000, but the functions section has none there/);
+    check("instructions of a function the export doesn't list are refused", r.ok, r.detail);
   }
 
   console.log("\n-- exports the index refuses --");
@@ -377,7 +472,7 @@ try {
         program: { info: { Analyzed: "true" } },
         strings: [{ address: "0x500000", value: "SHARED.WAD", length: 11, type: null, defined: false }],
         pointer_hits: [{ address: "0x600000", target: "0x500000", width: 4 }],
-        instructions: [["0x401000", "0x401000", "LWZ r3,0x0(r4)", [], [["0x600000", "READ"]]]],
+        instructions: [["0x401000", "0x401000", "LWZ r3,0x0(r4)", [], [["0x600000", "READ", -1]], []]],
         functions: [{
           name: "loader", entry: "0x401000", size: 8, body: [["0x401000", "0x401007"]], signature: "void loader(void)",
           calling_convention: "default", noreturn: false, thunk_of: null, source: "USER_DEFINED", refs_to: [], callees: [],
@@ -406,6 +501,7 @@ try {
       JSON.stringify([fn.matches[0].callers, fn.matches[0].callees]));
     check("…its data references apart from its calls", JSON.stringify(fn.matches[0].data_refs) === '[{"from":"0x404000","type":"DATA"}]', JSON.stringify(fn.matches[0].data_refs));
     check("…and its disassembly in address order", JSON.stringify(fn.matches[0].disassembly.map((d) => d.address)) === '["0x401000","0x401001"]', JSON.stringify(fn.matches[0].disassembly));
+    check("…and its normalized hash", /^[0-9a-f]{64}$/.test(fn.matches[0].hash ?? ""), String(fn.matches[0].hash));
     const inside = await adapter.functions.getFunction({ address: "0x401008", limit: 5, context: 0, relatedComments: false });
     check("an address inside a body finds the function containing it", inside.matches.map((m) => m.entry).join() === "0x401000", JSON.stringify(inside.matches.map((m) => m.entry)));
     const across = await adapter.functions.getFunction({ name: "loader", limit: 5, context: 0, relatedComments: false });
@@ -596,6 +692,160 @@ try {
     closed = await rejects(() => second.functions.getFunction(lookup), /index "bin-registry" was closed/);
     check("a config change closes the adapter it replaces", third !== second && closed.ok, closed.detail);
     clearAdapterCache();
+
+    console.log("\n-- notes stamped on compiled functions --");
+    const { NoteStore } = await import(pathToFileURL(join(root, "dist/notes/store.js")).href);
+    const { openFunctions } = await import(pathToFileURL(join(root, "dist/notes/functions.js")).href);
+    const { functionRepos, noteWrite, noteGet, noteSearch } = await import(pathToFileURL(join(root, "dist/notes/tools.js")).href);
+    const U = "USER_DEFINED";
+    /** A program of [name, base, source, code options] functions. */
+    const program = (...functions) => ({
+      functions: functions.map(([name, base, source, options]) => fnRow(name, base, source, codeAt(base, options).length)),
+      instructions: functions.flatMap(([, base, , options]) => codeAt(base, options)),
+    });
+    const original = program(["load_save", 0x401000, U], ["FUN_00402000", 0x402000, "DEFAULT", { limit: "0x20" }], ["stub", 0x403000, U, { limit: "0x30" }], ["dup", 0x404000, U, { limit: "0x40" }], ["dup", 0x405000, U, { limit: "0x41" }]);
+    const game = ghidraRoot("game", { "game.exe": original });
+    const extra = ghidraRoot("addon", { "game.exe": original, "addon.dll": original });
+    const gameFile = join(game.location, "game.stackmap", "game.exe.json");
+    /** Export the game again, as Ghidra would: a new file renamed over the old one. */
+    const reexport = (overrides, extraFields = {}) => {
+      const value = { ...JSON.parse(readFileSync(gameFile, "utf8")), ...overrides, ...extraFields, export_seconds: Math.random() };
+      writeFileSync(`${gameFile}.tmp`, JSON.stringify(value));
+      renameSync(`${gameFile}.tmp`, gameFile);
+    };
+    const gameRoots = [
+      { kind: "root", configured: game.location, path: game.location, include: null, exclude: null },
+      { kind: "alias", configured: "~/addon", path: extra.location, include: null, exclude: null },
+    ];
+    const gameAdapter = ghidraFactory.create({ ...cfg, name: "game" }, gameRoots);
+    const notes = new NoteStore(join(sandbox, "notes"));
+    try {
+      const roots = (repo) => (repo === "game" ? { roots: gameRoots } : { roots: null, reason: `no enabled index named "${repo}"` });
+      /** A note tool call as the server makes one: open the projects it needs, then run it. */
+      const call = async (tool, name, args) => {
+        const functionsFor = await openFunctions(functionRepos(notes, name, args), async (repo) => {
+          if (repo !== "game") throw new Error(`no enabled index named "${repo}"`);
+          return gameAdapter.functions.snapshot();
+        });
+        return tool(notes, args, roots, functionsFor);
+      };
+      const G = "~/addon";
+      const write = (id, functions, more = {}) => call(noteWrite, "note_write", { id, title: id, body: `About ${id}.`, repo: "game", functions, ...more });
+      const drift = async (id) => (await call(noteGet, "note_get", { id })).drift;
+
+      await Promise.all([gameAdapter.functions.snapshot(), gameAdapter.functions.snapshot()]);
+      const first = await write("named", [{ program: "/addon.dll", function: "load_save" }]);
+      check("note_write stamps a function and counts it", first.stampedFunctions === 1 && first.stampedFiles === 0 && first.staleExports === undefined, JSON.stringify(first));
+      const stamp = notes.get("named").functions[0];
+      check("a stamp records the program, alias, name, entry, source, hash and time",
+        stamp.program === "/addon.dll" && stamp.root === G && stamp.function === "load_save" && stamp.entry === "0x401000" && stamp.source === U && /^[0-9a-f]{64}$/.test(stamp.hash) && !Number.isNaN(Date.parse(stamp.at)), JSON.stringify(stamp));
+      const main = game.location;
+      const ofGame = (fn) => ({ program: "/game.exe", function: fn, root: main });
+      await write("user", [ofGame("load_save")]);
+      check("a function in the main root records no root", !("root" in notes.get("user").functions[0]), JSON.stringify(notes.get("user").functions));
+      await write("generated", [ofGame("0x00402000")]);
+      check("an entry address stamps the function there, whatever its padding", notes.get("generated").functions[0].function === "FUN_00402000" && notes.get("generated").functions[0].source === "DEFAULT", JSON.stringify(notes.get("generated").functions));
+      await write("second-dup", [ofGame("0x405000")]);
+      await write("stubby", [ofGame("stub")]);
+      await write("by-file-name", [{ program: "addon.dll", function: "stub" }]);
+      check("a program is also named without its leading slash, and stored with it", notes.get("by-file-name").functions[0].program === "/addon.dll");
+
+      const refusals = [
+        ["a program in two roots", [{ program: "/game.exe", function: "load_save" }], /functions\[0\]: more than one export is of "\/game\.exe" \(in .*, ~\/addon\); pass "root"/],
+        ["an unknown program", [{ program: "/nope.exe", function: "load_save" }], /no export of a program "\/nope\.exe"\. Known: \/game\.exe/],
+        ["an unknown root", [{ program: "/game.exe", function: "stub", root: "~/nope" }], /no root "~\/nope" in this project\. Known: /],
+        ["an unknown function", [ofGame("load")], /no function named "load" in \/game\.exe/],
+        ["a name several functions have", [ofGame("dup")], /2 functions are named "dup" in \/game\.exe \(dup at 0x404000, dup at 0x405000\); pass the entry address/],
+        ["an address inside a body", [ofGame("0x401004")], /no function starts at 0x401004 in \/game\.exe; it is inside load_save, whose entry is 0x401000/],
+        ["an address in no function", [ofGame("0x900000")], /no function starts at 0x900000 in \/game\.exe\.$/],
+        ["a string instead of a list", "load_save", /'functions' must be a list of \{"program"/],
+        ["an entry without a program", [{ function: "stub" }], /functions\[0\] = \{"function":"stub"\}/],
+        ["an entry with an unknown key", [{ ...ofGame("stub"), address: "0x1" }], /every entry in 'functions' must be/],
+        ["an entry whose function isn't a string", [{ program: "/game.exe", function: 4198400 }], /functions\[0\] = \{"program":"\/game\.exe","function":4198400\}/],
+      ];
+      for (const [label, functions, pattern] of refusals) {
+        const r = await rejects(() => write("refused", functions), pattern);
+        check(`note_write refuses ${label}`, r.ok, r.detail);
+      }
+      let r = await rejects(() => write("refused", [ofGame("stub")], { repo: "nowhere" }), /can't stamp functions — no enabled index named "nowhere"/);
+      check("note_write refuses functions when the note's project can't be found", r.ok, r.detail);
+      check("…and a refused write leaves no note", !notes.exists("refused"));
+
+      check("an untouched function is unchanged", JSON.stringify(await drift("user")) === JSON.stringify([{ program: "/game.exe", function: "load_save", entry: "0x401000", state: "unchanged" }]), JSON.stringify(await drift("user")));
+      reexport({});
+      check("…and still is after the same program is exported again", (await drift("user"))[0].state === "unchanged" && (await drift("generated"))[0].state === "unchanged", JSON.stringify(await drift("user")));
+
+      reexport(program(["load_save", 0x401000, U, { limit: "0x1a4" }], ["FUN_00402000", 0x402000, "DEFAULT", { limit: "0x21" }], ["stub", 0x413000, U, { limit: "0x30", table: 0x512000 }], ["dup", 0x404000, U, { limit: "0x40" }], ["dup", 0x405000, U, { limit: "0x41" }]));
+      check("a changed function is 'changed', read from the new export by the same adapter", (await drift("user"))[0].state === "changed" && (await drift("generated"))[0].state === "changed", JSON.stringify([await drift("user"), await drift("generated")]));
+      let d = (await drift("stubby"))[0];
+      check("a named function with the same hash elsewhere is 'moved', with its new entry", d.state === "moved" && d.new_entry === "0x413000" && d.new_name === undefined, JSON.stringify(d));
+      check("a function whose name another one shares is told apart by its entry", (await drift("second-dup"))[0].state === "unchanged", JSON.stringify(await drift("second-dup")));
+      let got = await call(noteGet, "note_get", { id: "stubby" });
+      check("a moved function has the same code, so it raises no caveat", got.caveat === null, String(got.caveat));
+      got = await call(noteGet, "note_get", { id: "user" });
+      check("a changed one does, naming it", /predates 1 change.*\/game\.exe load_save:changed/.test(got.caveat ?? ""), String(got.caveat));
+      const found = async (query) => (await call(noteSearch, "note_search", { query })).results;
+      const [hit] = await found("user");
+      check("note_search reports function drift and the caveat", hit.id === "user" && hit.drift[0].state === "changed" && /load_save:changed/.test(hit.caveat), JSON.stringify(hit));
+
+      reexport(program(["load_save", 0x431000, U, { limit: "0x1a4" }], ["parse_header", 0x402000, U, { limit: "0x20" }], ["save_slot", 0x403000, U, { limit: "0x30" }], ["dup", 0x444000, U, { limit: "0x50" }], ["dup", 0x455000, U, { limit: "0x41" }]));
+      d = (await drift("stubby"))[0];
+      check("a name that is gone, with the same hash at the entry, is 'renamed' with the new name", d.state === "renamed" && d.new_name === "save_slot" && d.new_entry === undefined, JSON.stringify(d));
+      d = (await drift("generated"))[0];
+      check("a generated name is only an address, so naming the function leaves it 'unchanged' and the name is reported", d.state === "unchanged" && d.new_name === "parse_header", JSON.stringify(d));
+      d = (await drift("user"))[0];
+      check("a function that both moved and changed is 'changed', with its new entry", d.state === "changed" && d.new_entry === "0x431000", JSON.stringify(d));
+      d = (await drift("second-dup"))[0];
+      check("among functions sharing a name, none at the entry, the one with the hash is it", d.state === "moved" && d.new_entry === "0x455000", JSON.stringify(d));
+
+      reexport(program(["a", 0x461000, U, { limit: "0x30" }], ["b", 0x462000, U, { limit: "0x30" }], ["dup", 0x463000, U, { limit: "0x50" }], ["dup", 0x464000, U, { limit: "0x51" }], ["other", 0x402000, U, { limit: "0x99" }]));
+      d = (await drift("stubby"))[0];
+      check("a function found by neither name nor entry is 'missing', listing the ones with its hash without choosing",
+        JSON.stringify({ ...d, program: undefined }) === JSON.stringify({ function: "stub", entry: "0x403000", state: "missing", candidates: [{ function: "a", entry: "0x461000" }, { function: "b", entry: "0x462000" }], candidate_count: 2 }), JSON.stringify(d));
+      d = (await drift("user"))[0];
+      check("…and with no function sharing its hash it lists none", d.state === "missing" && d.candidates === undefined, JSON.stringify(d));
+      d = (await drift("second-dup"))[0];
+      check("several functions with the name, none at the entry or with the hash, is 'unresolved', not a guess", d.state === "unresolved" && /2 functions are now named "dup" and none is at 0x405000 \(dup at 0x463000, dup at 0x464000\)/.test(d.reason), JSON.stringify(d));
+      const many = program(...Array.from({ length: 15 }, (_, i) => [`thunk${i}`, 0x470000 + i * 0x100, U, { limit: "0x30" }]));
+      reexport(many);
+      d = (await drift("stubby"))[0];
+      check("a hash many functions share lists the first ten and counts them all", d.candidates.length === 10 && d.candidate_count === 15, JSON.stringify([d.candidates?.length, d.candidate_count]));
+
+      reexport(original);
+      writeFileSync(join(game.dbDir, "db.5.gbf"), "saved in Ghidra");
+      got = await call(noteGet, "note_get", { id: "user" });
+      check("a stale export is still compared, and flagged with the reason",
+        got.drift[0].state === "unchanged" && got.drift[0].stale_export === true && /was saved in Ghidra since this export was written/.test(got.drift[0].stale_reason), JSON.stringify(got.drift));
+      check("…and the caveat says so", /1 function\(s\) were compared with a Ghidra export that is older/.test(got.caveat ?? ""), String(got.caveat));
+      const late = await write("late", [ofGame("stub")]);
+      check("a stamp taken from a stale export says so", late.staleExports?.length === 1 && /was saved in Ghidra since/.test(late.staleExports[0]), JSON.stringify(late));
+      renameSync(join(game.location, "game.rep"), join(game.location, "game.gone"));
+      d = (await drift("user"))[0];
+      check("an export whose freshness can't be checked is flagged \"unknown\", not fresh", d.state === "unchanged" && d.stale_export === "unknown" && /~index\.dat is missing/.test(d.stale_reason), JSON.stringify(d));
+      renameSync(join(game.location, "game.gone"), join(game.location, "game.rep"));
+
+      await write("user", undefined, { body: "Only the prose changed." });
+      check("updating a note without functions keeps its stamps", notes.get("user").functions[0]?.function === "load_save");
+
+      writeFileSync(join(sandbox, "notes", "elsewhere.md"), readFileSync(notes.pathFor("user"), "utf8").replace('id: "user"', 'id: "elsewhere"').replace('repo: "game"', 'repo: "nowhere"'));
+      d = (await drift("elsewhere"))[0];
+      check("a project that can't be found is 'unresolved', with the reason", d.state === "unresolved" && /no enabled index named "nowhere"/.test(d.reason), JSON.stringify(d));
+      writeFileSync(join(sandbox, "notes", "unaliased.md"), readFileSync(notes.pathFor("named"), "utf8").replace('id: "named"', 'id: "unaliased"').replace('root: "~/addon"', 'root: "~/old"'));
+      d = (await drift("unaliased"))[0];
+      check("an alias no longer configured is 'unresolved', with the reason", d.state === "unresolved" && /alias "~\/old" is no longer configured/.test(d.reason), JSON.stringify(d));
+      const text = readFileSync(gameFile, "utf8");
+      rmSync(gameFile);
+      d = (await drift("user"))[0];
+      check("a program whose export is gone is 'unresolved', saying which export is missing", d.state === "unresolved" && /no export of \/game\.exe in .*game\.gpr has no export in game\.stackmap/.test(d.reason), JSON.stringify(d));
+      writeFileSync(gameFile, text.replace(`"format_version":${FORMAT_VERSION}`, `"format_version":${FORMAT_VERSION - 1}`));
+      d = (await drift("user"))[0];
+      check("an export that can't be read is 'unresolved', with the reason", d.state === "unresolved" && new RegExp(`format_version is ${FORMAT_VERSION - 1}`).test(d.reason), JSON.stringify(d));
+      writeFileSync(gameFile, text);
+      check("…and it is compared again once it can be", (await drift("user"))[0].state === "unchanged", JSON.stringify(await drift("user")));
+    } finally {
+      notes.close();
+      gameAdapter.close();
+    }
   }
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
