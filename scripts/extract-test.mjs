@@ -622,6 +622,7 @@ console.log("\n-- binding forms beyond container calls: adapter --");
       "        #[Storage('local')] protected Filesystem $filesystem,",
       "        #[Config('app.timezone')] protected string $timezone,",
       "        #[Tag('reports')] protected ReportList $reports,",
+      "        #[Tag('reports')] iterable $reportIter,",
       "        #[\\SensitiveParameter] ?Filesystem $secret,",
       "        #[Unknown\\Thing] Filesystem $mystery,",
       "        #[MyContextual('a')] Filesystem $custom,",
@@ -729,7 +730,9 @@ console.log("\n-- binding forms beyond container calls: adapter --");
     check("an attribute whose class can't be classified is counted and named with file:line",
       s.undeterminedParameterAttributes === 1 && caveats.some((c) => c.includes("Unknown\\Thing") && c.includes(`${join(base, PHOTO)}:${lineOf(PHOTO, "#[Unknown")}`)), JSON.stringify({ s, caveats }));
     check("a contextual attribute on a parameter whose type isn't a class is counted and named",
-      s.contextualAttributesWithoutClassType === 1 && caveats.some((c) => c.includes("Config('app.timezone')") && c.includes(`:${lineOf(PHOTO, "#[Config(")}`)), JSON.stringify(caveats));
+      s.contextualAttributesWithoutClassType === 2 && caveats.some((c) => c.includes("Config('app.timezone')") && c.includes(`:${lineOf(PHOTO, "#[Config(")}`)), JSON.stringify(caveats));
+    check("#[Tag] on an iterable parameter, the form tagged() can fill, is counted and named, not an edge",
+      !photoLines.includes(lineOf(PHOTO, "iterable $reportIter")) && caveats.some((c) => c.includes("#[Tag('reports')] on iterable $reportIter") && c.includes(`:${lineOf(PHOTO, "iterable $reportIter")}`)), JSON.stringify(caveats));
     check("a contextual attribute on an anonymous class's constructor is counted and named",
       s.unownedConstructorAttributes === 1 && caveats.some((c) => c.includes("anonymous class") && c.includes(`:${lineOf(PHOTO, "#[Storage('s3')]")}`)), JSON.stringify(caveats));
 
