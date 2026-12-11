@@ -11,7 +11,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import crossSpawn from "cross-spawn";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -414,11 +414,15 @@ try {
       // A note stamped on a function goes stale when the function changes, not when the program is
       // exported again. stackmap_indexes isn't called here: it would reopen the export by itself.
       const exportFile = join(ghidraRoot, "binaries.stackmap", "game.exe.json");
+      let exports = 0;
       const reexport = (edit) => {
         const value = JSON.parse(readFileSync(exportFile, "utf8"));
         value.exporter.exported_at = new Date().toISOString();
         edit(value);
         writeFileSync(`${exportFile}.tmp`, JSON.stringify(value));
+        // A new export is told by its time and size; these could share both within one clock tick.
+        const time = new Date(Date.now() + ++exports * 5000);
+        utimesSync(`${exportFile}.tmp`, time, time);
         renameSync(`${exportFile}.tmp`, exportFile);
       };
       r = await call("note_write", { title: "load_save reads the slot", body: "It opens SAVE.WAD and reads the slot header.", repo: "binary", functions: [{ program: "/game.exe", function: "load_save" }] });
