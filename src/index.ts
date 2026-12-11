@@ -213,8 +213,10 @@ const TOOLS = [
     name: "stackmap_resolve",
     description:
       "Resolve a class/interface name to its files and every edge stackmap has for it, per project in scope, kept in separate fields because they are different kinds of evidence: " +
-      "`implementedBy`/`implements` are container bindings only; `subtypes`/`supertypes` are PHP `extends`/`implements` declarations; " +
-      "`injections`/`injectedInto` are contextual when()->needs()->give() overrides. Every file carries the root it belongs to. " +
+      "`implementedBy`/`implements` are container bindings only — bind/singleton/scoped/instance calls, a service provider's `$bindings`/`$singletons`, and #[Bind]/#[BindWhen]/#[Singleton]/#[Scoped] attributes — each with a `lifetime` (bind, singleton, scoped) and, for #[Bind], any `environments`; " +
+      "`subtypes`/`supertypes` are PHP `extends`/`implements` declarations; " +
+      "`injections`/`injectedInto` are contextual overrides: when()->needs()->give() chains and #[Give]/contextual attributes (#[Config], #[Tag], …) on constructor parameters; " +
+      "`extensions` are extend() decorators applied when this abstract resolves; `tags` are the container tags a tag() call puts this symbol in. Every file carries the root it belongs to. " +
       "Read `caveats` before treating any empty list as 'nothing does this' — runtime-computed binding sites and unscanned directories are reported there.",
     inputSchema: {
       type: "object",
@@ -229,9 +231,11 @@ const TOOLS = [
   {
     name: "stackmap_bindings",
     description:
-      "Return the resolution table as abstract -> concrete -> root/declaringFile:line, across every project in scope, each edge tagged with its project. Defaults to the container binding table: global bindings plus " +
-      "contextual when()->needs()->give() overrides (which carry a `context` — the class being resolved). " +
-      "Pass kind='declaration' for PHP extends/implements edges, or kind='contextual' to answer 'what gets injected into X'. " +
+      "Return the resolution table as abstract -> concrete -> root/declaringFile:line, across every project in scope, each edge tagged with its project. Defaults to the container binding table: global bindings " +
+      "(container calls, provider `$bindings`/`$singletons`, #[Bind]/#[BindWhen]/#[Singleton]/#[Scoped]; each with a `lifetime`, and `environments` for #[Bind]) plus " +
+      "contextual overrides (when()->needs()->give() and #[Give]/contextual constructor-parameter attributes, which carry a `context` — the class being resolved; a tag given carries `tagMembers`) plus " +
+      "extend() decorators (kind 'extension', concrete null). " +
+      "Pass kind='declaration' for PHP extends/implements edges, kind='contextual' to answer 'what gets injected into X', or kind='extension' for decorators. " +
       "Edges with `computedAbstract: true` are sites whose abstract is decided at runtime; `inferredFrom` marks an edge derived from an iterated const rather than written literally.",
     inputSchema: {
       type: "object",
@@ -239,8 +243,8 @@ const TOOLS = [
         ...SCOPE_ARG,
         kind: {
           type: "string",
-          enum: ["bindings", "container", "contextual", "declaration", "all"],
-          description: "Which edge kinds to return. Default 'bindings' = container + contextual.",
+          enum: ["bindings", "container", "contextual", "extension", "declaration", "all"],
+          description: "Which edge kinds to return. Default 'bindings' = container + contextual + extension.",
         },
         filter: { type: "string", description: "Case-insensitive substring matched against abstract, concrete, context, and declaring file." },
         limit: { type: "number", description: "Max rows to return (default 100)." },
@@ -397,11 +401,12 @@ const TOOLS = [
 ] as const;
 
 const KIND_SETS: Record<string, EdgeKind[]> = {
-  bindings: ["container", "contextual"],
+  bindings: ["container", "contextual", "extension"],
   container: ["container"],
   contextual: ["contextual"],
+  extension: ["extension"],
   declaration: ["declaration"],
-  all: ["container", "contextual", "declaration"],
+  all: ["container", "contextual", "extension", "declaration"],
 };
 
 function text(value: unknown) {
@@ -527,7 +532,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const hit = requireCapability(adapter, "resolve", idx.name, "stackmap_resolve").resolveSymbol(args.symbol);
         const edgeCount =
           hit.implementedBy.length + hit.implements.length + hit.subtypes.length +
-          hit.supertypes.length + hit.injections.length + hit.injectedInto.length;
+          hit.supertypes.length + hit.injections.length + hit.injectedInto.length +
+          hit.extensions.length + hit.tags.length;
         if (!hit.exists && edgeCount === 0) {
           return {
             ...hit,
