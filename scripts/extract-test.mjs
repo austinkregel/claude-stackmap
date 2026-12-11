@@ -550,6 +550,7 @@ console.log("\n-- binding forms beyond container calls: adapter --");
       "    public $bindings = [",
       "        ServerProvider::class => DigitalOceanServerProvider::class,",
       "        'cache.store' => DigitalOceanServerProvider::class,",
+      "        DigitalOceanServerProvider::class,",
       "    ];",
       "    public $singletons = [",
       "        DowntimeNotifier::class => PingdomDowntimeNotifier::class,",
@@ -631,7 +632,9 @@ console.log("\n-- binding forms beyond container calls: adapter --");
       "        #[Storage('first')] #[Config('second')] Filesystem $two,",
       "    ) {}",
       "",
-      "    public function show(#[CurrentUser] UserRepository $user) {}",
+      "    public function show(#[CurrentUser] UserRepository $user, #[Unknown\\Other] UserRepository $other, #[Marker] UserRepository $plain) {",
+      "        return fn (#[Config('app.name')] string $name) => $name;",
+      "    }",
       "",
       "    #[Give(DatabaseRepository::class)]",
       "    public function other(UserRepository $users) {}",
@@ -665,16 +668,25 @@ console.log("\n-- binding forms beyond container calls: adapter --");
       { kind: "container", concrete: "App\\Services\\PingdomDowntimeNotifier", lifetime: "singleton", root: base, declaredIn: PROVIDER, declaredLine: lineOf(PROVIDER, "DowntimeNotifier::class =>") });
     one("an entry with a string key is reported as a computed abstract with its source text", edge("container:bindings-property", "'cache.store'"),
       { computedAbstract: true, concrete: "App\\Services\\DigitalOceanServerProvider", lifetime: "bind", declaredLine: lineOf(PROVIDER, "'cache.store'") });
-    one("a list entry in $singletons is reported as a computed abstract with its source text", edge("container:singletons-property", "ServerToolsProvider::class"),
-      { computedAbstract: true, concrete: null, lifetime: "singleton", declaredLine: lineOf(PROVIDER, "        ServerToolsProvider::class,") });
+    one("a list entry in $singletons binds the class to itself as a singleton", edge("container:singletons-property", "App\\Services\\ServerToolsProvider"),
+      { concrete: "App\\Services\\ServerToolsProvider", lifetime: "singleton", declaredLine: lineOf(PROVIDER, "        ServerToolsProvider::class,") });
+    check("…and is not a computed abstract", !("computedAbstract" in (edge("container:singletons-property", "App\\Services\\ServerToolsProvider")[0] ?? {})));
+    const listed = edge("container:bindings-property", "DigitalOceanServerProvider::class");
+    one("a list entry in $bindings stays a computed abstract: Laravel binds it under its integer key", listed,
+      { computedAbstract: true, concrete: null, lifetime: "bind", declaredLine: lineOf(PROVIDER, "        DigitalOceanServerProvider::class,") });
+    check("…and its note says so", /bound under its integer key/.test(listed[0]?.note ?? ""), JSON.stringify(listed));
     one("a provider that extends ServiceProvider through a scanned parent counts", edge("container:bindings-property", "App\\Contracts\\Mailer"),
       { concrete: "App\\Services\\SesMailer", declaredIn: CHILD, declaredLine: 5 });
     check("$bindings on a class that is not a service provider is no edge",
       adapter.resolveSymbol("App\\Contracts\\Ghost").implementedBy.length === 0, JSON.stringify(adapter.resolveSymbol("App\\Contracts\\Ghost").implementedBy));
-    check("a provider whose parent isn't scanned is not read, and is named in caveats",
+    const vendorChild = adapter.resolveSymbol("App\\Providers\\VendorChildProvider").caveats;
+    check("a provider whose parent isn't scanned is not read; a resolve of that provider names the site",
       edge("container:bindings-property", "App\\Contracts\\Queue").length === 0 &&
-        adapter.resolveSymbol("App\\Contracts\\Queue").caveats.some((c) => c.includes("Vendor\\Pkg\\PackageProvider is not scanned") && c.includes(`${join(base, VENDOR_CHILD)}:5`)),
-      JSON.stringify(adapter.resolveSymbol("App\\Contracts\\Queue").caveats));
+        vendorChild.some((c) => c.startsWith("1 $bindings/$singletons") && c.includes("undeterminedProviderProperties") && c.includes("Vendor\\Pkg\\PackageProvider is not scanned") && c.includes(`${join(base, VENDOR_CHILD)}:5`)),
+      JSON.stringify(vendorChild));
+    const queue = adapter.resolveSymbol("App\\Contracts\\Queue").caveats;
+    check("…a resolve of another class gives the project-wide count and no sites",
+      queue.some((c) => c.startsWith("1 $bindings/$singletons") && /none of them is in App\\Contracts\\Queue/.test(c) && !c.includes(VENDOR_CHILD)), JSON.stringify(queue));
 
     // 2 + 3. #[Bind] / #[BindWhen], lifetime from #[Singleton] / #[Scoped].
     const pusher = edge("container:attribute-bind", "App\\Contracts\\EventPusher");
@@ -714,7 +726,7 @@ console.log("\n-- binding forms beyond container calls: adapter --");
       { concrete: null });
     const photoLines = table.filter((e) => e.declaredIn === PHOTO).map((e) => e.declaredLine);
     check("the constructor's attributes make exactly the expected edges",
-      photoLines.join() === [lineOf(PHOTO, "#[Give(DatabaseRepository::class)] protected"), lineOf(PHOTO, "#[Storage('local')]"), lineOf(PHOTO, "#[Tag('reports')]"), lineOf(PHOTO, "#[MyContextual"), lineOf(PHOTO, "#[InheritedContextual]"), lineOf(PHOTO, "#[Storage('first')]")].join(),
+      photoLines.join() === [lineOf(PHOTO, "#[Give(DatabaseRepository::class)] protected"), lineOf(PHOTO, "#[Storage('local')]"), lineOf(PHOTO, "#[Config('app.timezone')]"), lineOf(PHOTO, "#[Tag('reports')] protected"), lineOf(PHOTO, "iterable $reportIter"), lineOf(PHOTO, "#[MyContextual"), lineOf(PHOTO, "#[InheritedContextual]"), lineOf(PHOTO, "#[Storage('first')]")].join(),
       JSON.stringify(photoLines));
     const two = table.find((e) => e.declaredIn === PHOTO && e.declaredLine === lineOf(PHOTO, "#[Storage('first')]"));
     check("only the first contextual attribute on a parameter is an edge; the note names the rest",
@@ -729,10 +741,25 @@ console.log("\n-- binding forms beyond container calls: adapter --");
     const caveats = adapter.resolveSymbol("App\\Http\\PhotoController").caveats;
     check("an attribute whose class can't be classified is counted and named with file:line",
       s.undeterminedParameterAttributes === 1 && caveats.some((c) => c.includes("Unknown\\Thing") && c.includes(`${join(base, PHOTO)}:${lineOf(PHOTO, "#[Unknown")}`)), JSON.stringify({ s, caveats }));
-    check("a contextual attribute on a parameter whose type isn't a class is counted and named",
-      s.contextualAttributesWithoutClassType === 2 && caveats.some((c) => c.includes("Config('app.timezone')") && c.includes(`:${lineOf(PHOTO, "#[Config(")}`)), JSON.stringify(caveats));
-    check("#[Tag] on an iterable parameter, the form tagged() can fill, is counted and named, not an edge",
-      !photoLines.includes(lineOf(PHOTO, "iterable $reportIter")) && caveats.some((c) => c.includes("#[Tag('reports')] on iterable $reportIter") && c.includes(`:${lineOf(PHOTO, "iterable $reportIter")}`)), JSON.stringify(caveats));
+    one("a contextual attribute on a parameter whose type isn't a class needs the parameter by name, as needs('$x') does",
+      ctx("$timezone", "container:attribute-contextual"), { concrete: null, declaredIn: PHOTO, declaredLine: lineOf(PHOTO, "#[Config('app.timezone')]") });
+    check("…and there is no counter for it any more", !("contextualAttributesWithoutClassType" in s), JSON.stringify(s));
+    const methodSites = [lineOf(PHOTO, "public function show("), lineOf(PHOTO, "#[Config('app.name')]")];
+    check("contextual attributes on method and closure parameters are counted, the unclassifiable one too, the non-contextual one not",
+      s.methodParameterAttributes === 3 && !table.some((e) => e.declaredIn === PHOTO && methodSites.includes(e.declaredLine)), JSON.stringify(s));
+    check("…and a resolve of the class names each site",
+      caveats.some((c) => c.startsWith("3 contextual attribute(s), or ones that could not be classified, are on a method") && c.includes("methodParameterAttributes") &&
+        c.includes(`#[CurrentUser] on $user of a method in App\\Http\\PhotoController (${join(base, PHOTO)}:${methodSites[0]})`) &&
+        c.includes("#[Unknown\\Other] on $other of a method in App\\Http\\PhotoController, which could not be classified") &&
+        c.includes(`#[Config('app.name')] on $name of a closure in App\\Http\\PhotoController (${join(base, PHOTO)}:${methodSites[1]})`) && !c.includes("Marker")),
+      JSON.stringify(caveats));
+    const elsewhere = adapter.resolveSymbol("App\\Services\\Service").caveats;
+    check("a resolve of another class gives each attribute count with a pointer to stats, and none of the sites",
+      ["undeterminedParameterAttributes", "methodParameterAttributes", "unownedConstructorAttributes"].every((k) => elsewhere.some((c) => c.includes(`counted as ${k} in stackmap_indexes`) && c.includes("none of them is in App\\Services\\Service"))) &&
+        !elsewhere.some((c) => c.includes(PHOTO)), JSON.stringify(elsewhere));
+    const tableCaveats = adapter.tableCaveats();
+    check("the table's caveats give the project-wide counts only",
+      tableCaveats.length === 5 && tableCaveats.every((c) => !c.includes(base)) && tableCaveats.some((c) => c.startsWith("3 ") && c.includes("methodParameterAttributes")), JSON.stringify(tableCaveats));
     check("a contextual attribute on an anonymous class's constructor is counted and named",
       s.unownedConstructorAttributes === 1 && caveats.some((c) => c.includes("anonymous class") && c.includes(`:${lineOf(PHOTO, "#[Storage('s3')]")}`)), JSON.stringify(caveats));
 
@@ -753,6 +780,10 @@ console.log("\n-- binding forms beyond container calls: adapter --");
     check("giveTagged('reports') is linked to the tag's members",
       reports.length === 1 && reports[0].tagMembers.map((m) => m.member).join() === "App\\Reports\\CpuReport,App\\Reports\\MemoryReport", JSON.stringify(reports));
     const tagAttr = ctx("App\\Reports\\ReportList", "container:attribute-contextual");
+    const tagIter = ctx("$reportIter", "container:attribute-contextual");
+    check("#[Tag('reports')] on an iterable parameter is an edge for $reportIter, linked to the tag's members",
+      tagIter.length === 1 && tagIter[0].tagMembers?.map((m) => m.member).join() === "App\\Reports\\CpuReport,App\\Reports\\MemoryReport" &&
+        tagIter[0].declaredLine === lineOf(PHOTO, "iterable $reportIter") && /overrides the constructor parameter \$reportIter/.test(tagIter[0].note), JSON.stringify(tagIter));
     check("#[Tag('reports')] is linked to the tag's members", tagAttr.length === 1 && tagAttr[0].tagMembers?.length === 2, JSON.stringify(tagAttr));
     const audits = table.filter((e) => e.abstract === "$audits");
     check("a tag nothing scanned puts anything in says so", audits[0]?.tagMembers?.length === 0 && /no scanned tag\(\) call/.test(audits[0].note), JSON.stringify(audits));
