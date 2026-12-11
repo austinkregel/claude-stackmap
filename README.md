@@ -417,12 +417,38 @@ makes the parent active again there.
 | Tool | Does |
 |---|---|
 | `plan_status` | this session's active plan, open tasks, parent chain, open children; paused, delivered, and draft plans. With `id`, one plan's full record with its parents |
-| `plan_create` | a root plan, made active; with `from_task`, a child of the active plan, pausing it at that task. A plan already active and no `from_task` is refused, and so is `from_task` with no active plan |
+| `plan_create` | a root plan, made active; with `from_task`, a child of the active plan, pausing it at that task. A plan already active and no `from_task` is refused, and so is `from_task` with no active plan. With `plan_mode`, imports an approved plan-mode plan (below) |
 | `plan_select` | make a plan active, pausing the current one; `take_over` moves another session's plan here |
 | `plan_list` | plans filtered by `status`, `project`, `owner` (`"me"`), `under` |
 | `plan_add_task`, `plan_update_task` | add tasks; change text or move between `todo`, `doing`, `done` |
 | `plan_resolve_task` | set `not_needed`, `wont_deliver`, or `already_done` with your quoted words |
 | `plan_close` | close a plan and resume its parent |
+
+### Importing a plan-mode plan
+
+When you approve a plan in Claude Code's plan mode, the `plan-mode-import` hook (after
+`ExitPlanMode`) offers it, once, as a stackmap plan. From then on the work is tracked with the
+`plan_*` tools; the plan-mode file is never synced or read again.
+
+- **Tasks.** Only unchecked top-level checklist items (`- [ ] …`, also `*` or `+`, at the start of a
+  line) become tasks. Indented lines under one, nested items included, become part of its text.
+  Checked items (`- [x]`) are not imported, and Claude is told which: only you can mark a task
+  `already_done`. Checklist lines inside fenced code are ignored. A plan with no unchecked top-level
+  item isn't imported, and Claude is told to write its tasks as a checklist.
+- **Where it goes.** With no active plan in the session, the import is a root plan. With one, it
+  becomes a child of that plan's one task in state `doing`. If no task, or more than one, is
+  `doing`, nothing is offered as-is: Claude is told why and to ask you which task it belongs under.
+- **Deliverable.** It can't be known ahead of time, so Claude asks you (in-place, branch, or
+  document), then calls `plan_create` with `plan_mode: {plan_file, sha256}` and no `tasks`.
+- **The approved text.** The server re-reads the plan file and refuses the import, naming both
+  hashes, if it changed since you approved it: plan mode reuses one file per session and overwrites
+  it. The plan records the approved text as `source: {kind: "plan-mode", revisions: [...]}`.
+- The hook never blocks. A payload missing what it needs, a plan file that doesn't match the approved
+  plan, or an unreadable plan store is shown to you in a message. A subagent's plan, and a teammate's
+  plan still waiting for its lead, are not offered; you are told so. A Claude Code host that doesn't
+  save the approved plan to a file (Claude Code 2.1.332 has such a mode, apparently for hosts with no
+  local disk) leaves nothing for the server to check, so nothing is imported there either; you are told
+  so, and nothing is imported from the plan text alone.
 
 ## Guards
 
@@ -671,14 +697,14 @@ npm run guard-test         # destructive-command and commit-message rules, plan-
 npm run truncate-test      # no-truncate
 npm run suppress-test      # no-suppress and the suppression catalog
 npm run house-rules-test   # house rules: extend/replace/disable, and every failure path
-npm run hooks-test         # the hook-open launcher, freshness, fetch sanity, config.example.json
+npm run hooks-test         # the hook-open launcher, freshness, fetch sanity, plan-mode import, config.example.json
 npm run audit-test         # the auditor's report check
 npm run cli-test           # every sm subcommand: output, counts, --json, exit codes
 npm run config-test        # config resolution, per-entry validation, scope, detection, roots, caching, add-index
 npm run extract-test       # PHP extractors + adapter wiring, including several roots, on inline fixtures
 npm run notes-test         # note store and file format, stamps across roots, typed notes, note_query, the data tokenizer
 npm run ghidra-test        # the export reader, the SQLite index, staleness, and the adapter, on inline fixtures
-npm run plans-test         # the plan store: config section, validation, nesting, ownership, closing
+npm run plans-test         # the plan store: config section, validation, nesting, ownership, closing, plan-mode import
 npm run smoke              # every MCP tool over stdio on Laravel fixtures, including scope, aliases, plans, and failure paths
 ```
 
@@ -723,6 +749,7 @@ scripts/
   house-rules.mjs      house rules injection
   plan-store.mjs       plans: the `plans` config section, record format, lifecycle rules (a library; types in plan-store.d.mts)
   plan-identity.mjs    stamps the calling session into every plan_* call
+  plan-mode-import.mjs offers an approved plan-mode plan for import as a stackmap plan
   deliverables.mjs     the auditor's closing block and its check
   audit-check.mjs      the auditor's report check, Reproducers verified against its transcript
   agent-transcript.mjs reads a subagent transcript's Bash calls and results (a library, not a hook)

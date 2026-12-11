@@ -66,9 +66,12 @@ export function blockStop(reason) {
   process.exitCode = 2;
 }
 
-/** SessionStart / SubagentStart / UserPromptSubmit: add text to Claude's context. */
-export function addContext(hookEventName, text) {
-  emit({ hookSpecificOutput: { hookEventName, additionalContext: text } });
+/**
+ * SessionStart / SubagentStart / UserPromptSubmit / PostToolUse: add text to Claude's context (for
+ * PostToolUse, next to the tool result). `userMessage`, when given, is also shown to the user.
+ */
+export function addContext(hookEventName, text, userMessage) {
+  emit({ ...(userMessage === undefined ? {} : { systemMessage: userMessage }), hookSpecificOutput: { hookEventName, additionalContext: text } });
 }
 
 /** PostToolUse: warn Claude about a tool result that already happened. Exit 2 makes Claude see stderr. */

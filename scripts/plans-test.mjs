@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
  * Suite for scripts/plan-store.mjs: the `plans` config section, record validation, storage, and the
- * lifecycle rules (nesting, ownership, final states, closing). No build needed. Every check runs
+ * lifecycle rules (nesting, ownership, final states, closing), and the plan-mode import (task
+ * extraction, the sha256 check, the recorded source). No build needed. Every check runs
  * against a temporary config, HOME, and plans directory.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -224,6 +226,76 @@ try {
     check("save() refuses an invalid plan", /refusing to save/.test(thrown(() => bad.save({ ...good, status: "open" }))?.message ?? ""));
     check("a user-only state without a resolution is invalid", S.validatePlan({ ...good, tasks: [{ id: "t1", text: "x", state: "wont_deliver", evidence: null, resolution: null, children: [] }] }).some((i) => /needs a resolution/.test(i)));
     check("status closed and the closed record agree", S.validatePlan({ ...good, status: "closed" }).some((i) => /set exactly when status is closed/.test(i)));
+  }
+
+  console.log("\n-- plan-mode import: extracting tasks --");
+  {
+    const t = (lines) => S.planModeTasks(lines.join("\n"));
+    let x = t(["# Plan", "", "- [ ] first", "* [ ] second", "+ [ ] third", "- plain bullet", "1. [ ] numbered", "  - [ ] indented"]);
+    check("unchecked top-level items with -, * and + become tasks; plain, numbered and indented items don't", JSON.stringify(x.tasks) === JSON.stringify(["first", "second", "third"]), JSON.stringify(x));
+    x = t(["- [ ] Build the importer", "  - [ ] parse checklists", "    - detail", "  more text", "", "  - [x] already nested", "- [ ] Test it"]);
+    check("nested items and continuation lines are folded into their parent task's text",
+      x.tasks[0] === "Build the importer\n- [ ] parse checklists\n  - detail\nmore text\n\n- [x] already nested" && x.tasks[1] === "Test it" && x.notImported.length === 0, JSON.stringify(x));
+    x = t(["- [x] set up the repo", "  - with a nested line", "- [X] write the readme", "- [ ] ship"]);
+    check("checked items, x or X, are not imported and are reported with their line", x.tasks.join() === "ship" &&
+      JSON.stringify(x.notImported) === JSON.stringify([{ line: 1, text: "set up the repo", reason: "checked" }, { line: 3, text: "write the readme", reason: "checked" }]), JSON.stringify(x));
+    x = t(["```markdown", "- [ ] inside a backtick fence", "```", "~~~", "- [ ] inside a tilde fence", "```", "- [ ] still inside: a ``` line doesn't close a ~~~ fence", "~~~", "- [ ] after the fences"]);
+    check("checklist-looking lines inside fenced code blocks are ignored", x.tasks.join() === "after the fences" && x.notImported.length === 0, JSON.stringify(x));
+    x = t(["- [ ] with code", "  ```", "  - [ ] a line inside the item's fence", "", "  ```", "- [ ] next"]);
+    check("a fence opened inside an item stays part of that item", x.tasks.length === 2 && x.tasks[0] === "with code\n```\n- [ ] a line inside the item's fence\n\n```" && x.tasks[1] === "next", JSON.stringify(x));
+    x = t(["- [ ] with code", "  ```", "- [ ] at column 0 inside the item's fence", "  ```", "- [ ] next"]);
+    check("…even a column-0 checklist line inside that fence", x.tasks.length === 2 && x.tasks[0].includes("- [ ] at column 0 inside the item's fence") && x.tasks[1] === "next", JSON.stringify(x));
+    x = t(["- [ ] open fence below", "```", "- [ ] never closed"]);
+    check("a fence left open runs to the end", x.tasks.join() === "open fence below", JSON.stringify(x));
+    x = S.planModeTasks("- [ ] windows\r\n  - nested\r\n- [ ] line endings\r\n");
+    check("CRLF line endings", JSON.stringify(x.tasks) === JSON.stringify(["windows\n- nested", "line endings"]), JSON.stringify(x));
+    x = t(["- [ ]", "- [ ]   ", "- [ ]text-without-space", "- [ ] real"]);
+    check("an item with no text is reported as empty, not imported; a box without a space after it isn't an item",
+      x.tasks.join() === "real" && JSON.stringify(x.notImported) === JSON.stringify([{ line: 1, text: "", reason: "empty" }, { line: 2, text: "", reason: "empty" }]), JSON.stringify(x));
+    x = t(["# Plan", "1. Do this", "2. Then that"]);
+    check("a plan with no checklist yields no tasks", x.tasks.length === 0 && x.notImported.length === 0, JSON.stringify(x));
+    check("a non-string plan is refused", thrown(() => S.planModeTasks(null)) instanceof PlanError);
+  }
+
+  console.log("\n-- plan-mode import: plan_create with plan_mode --");
+  {
+    const pm = S.openStore(join(sandbox, "pm-plans"));
+    const actor = { session_id: "session-pm", agent_id: null };
+    const planFile = join(sandbox, "approved-plan.md");
+    const approved = "# Import plans\n\n- [x] research\n- [ ] write the hook\n  - with tests\n- [ ] document it\n";
+    writeFileSync(planFile, approved);
+    const { sha256, text } = S.readPlanFile(planFile);
+    check("readPlanFile hashes the bytes on disk", text === approved && sha256 === createHash("sha256").update(approved).digest("hex"));
+    check("readPlanFile refuses a relative path", /expected an absolute path/.test(thrown(() => S.readPlanFile("plan.md"))?.message ?? ""));
+    check("readPlanFile names a file that can't be read", /can't be read/.test(thrown(() => S.readPlanFile(join(sandbox, "nope.md")))?.message ?? ""));
+
+    const args = { title: "Import plans", deliverable: inPlace, plan_mode: { plan_file: planFile, sha256 } };
+    check("tasks alongside plan_mode is refused", /tasks: not accepted with plan_mode/.test(thrown(() => S.createPlan(pm, actor, { ...args, tasks: ["x"] }))?.message ?? ""));
+    check("an empty tasks list alongside plan_mode is refused too", /tasks: not accepted with plan_mode/.test(thrown(() => S.createPlan(pm, actor, { ...args, tasks: [] }))?.message ?? ""));
+    check("plan_mode with an unknown key is refused", /plan_mode\.extra: unknown key/.test(thrown(() => S.createPlan(pm, actor, { ...args, plan_mode: { ...args.plan_mode, extra: 1 } }))?.message ?? ""));
+    check("plan_mode without sha256 is refused", /plan_mode\.sha256: missing/.test(thrown(() => S.createPlan(pm, actor, { ...args, plan_mode: { plan_file: planFile } }))?.message ?? ""));
+    check("plan_mode with a malformed sha256 is refused", /expected a sha256 hex digest/.test(thrown(() => S.createPlan(pm, actor, { ...args, plan_mode: { plan_file: planFile, sha256: "abc" } }))?.message ?? ""));
+    const stale = "0".repeat(64);
+    err = thrown(() => S.createPlan(pm, actor, { ...args, plan_mode: { plan_file: planFile, sha256: stale } }));
+    check("a sha256 that differs from the file's is refused, naming both hashes", err instanceof PlanError && err.message.includes(`sha256 now ${sha256}, approved ${stale}`) && err.message.includes("nothing was created"), err?.message);
+    check("…and nothing was written", pm.list().plans.length === 0);
+
+    const root = S.createPlan(pm, actor, args, new Date("2026-12-11T10:00:00.000Z"));
+    check("the import's tasks are the unchecked top-level items, nested lines folded in", JSON.stringify(root.tasks.map((t) => [t.id, t.text, t.state])) === JSON.stringify([["t1", "write the hook\n- with tests", "todo"], ["t2", "document it", "todo"]]), JSON.stringify(root.tasks));
+    check("the source is recorded as plan-mode with one revision", JSON.stringify(root.source) === JSON.stringify({ kind: "plan-mode", revisions: [{ sha256, text: approved, plan_file: planFile, at: "2026-12-11T10:00:00.000Z" }] }), JSON.stringify(root.source));
+    check("the imported plan is a valid record on disk", S.validatePlan(JSON.parse(readFileSync(join(pm.dir, `${root.id}.json`), "utf8"))).length === 0 && root.parent === null && root.status === "active");
+
+    S.updateTask(pm, actor, { id: root.id, task: "t1", state: "doing" });
+    const second = join(sandbox, "approved-child.md");
+    writeFileSync(second, "Found a side issue.\n\n- [ ] dig into it\n");
+    const { plan: child, parent } = S.createChild(pm, actor, { title: "Side issue", deliverable: inPlace, from_task: "t1", plan_mode: { plan_file: second, sha256: S.readPlanFile(second).sha256 } });
+    check("an import under the doing task becomes its child", child.parent?.plan === root.id && child.parent?.task === "t1" && parent.status === "paused" && parent.tasks[0].children.includes(child.id), JSON.stringify(child.parent));
+    check("the child's tasks and source come from its plan file", child.tasks.map((t) => t.text).join() === "dig into it" && child.source.kind === "plan-mode" && child.source.revisions[0].plan_file === second);
+
+    const empty = join(sandbox, "no-checklist.md");
+    writeFileSync(empty, "# Plan\n\n- [x] done already\n1. a numbered step\n");
+    err = thrown(() => S.createPlan(pm, { session_id: "session-pm2", agent_id: null }, { title: "x", deliverable: inPlace, plan_mode: { plan_file: empty, sha256: S.readPlanFile(empty).sha256 } }));
+    check("a plan file with no unchecked top-level item is refused with the reason", /no unchecked top-level checklist item/.test(err?.message ?? "") && /1 checked item\(s\) are never imported/.test(err?.message ?? ""), err?.message);
   }
 
   console.log("\n-- plan-store.d.mts declares every export --");

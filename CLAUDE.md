@@ -38,14 +38,14 @@ node scripts/guard-test.mjs         # destructive commands, commit messages, pla
 node scripts/truncate-test.mjs      # no-truncate
 node scripts/suppress-test.mjs      # no-suppress + suppression catalog integrity
 node scripts/house-rules-test.mjs   # house rules: extend/replace/disable and every failure path
-node scripts/hooks-test.mjs         # the hook-open launcher, freshness, fetch sanity, config.example.json
+node scripts/hooks-test.mjs         # the hook-open launcher, freshness, fetch sanity, plan-mode import, config.example.json
 node scripts/audit-test.mjs         # the auditor's report check, Reproducers against transcript fixtures, lag retries
 node scripts/cli-test.mjs           # every sm subcommand through bin/sm: output, counts, --json, exit codes
 node scripts/config-test.mjs        # config resolution, per-entry validation, scope, detection, roots, cache, addIndex  (needs dist/)
 node scripts/extract-test.mjs       # PHP extractors + adapter wiring, several roots, inline fixtures  (needs dist/)
 node scripts/notes-test.mjs         # note store: supersession, drift, stamps across roots, file format, typed notes, note_query, tokenizer  (needs dist/)
-node scripts/plans-test.mjs         # plan store: plans config section, record validation, nesting, ownership, final states, closing
-node scripts/smoke.mjs              # every MCP tool over stdio: scope, aliases, duplicates, add-index, typed notes, notesDir change, plan tools, plus a no-config server  (needs dist/)
+node scripts/plans-test.mjs         # plan store: plans config section, record validation, nesting, ownership, final states, closing, plan-mode import
+node scripts/smoke.mjs              # every MCP tool over stdio: scope, aliases, duplicates, add-index, typed notes, notesDir change, plan tools, a plan-mode import through the hooks, plus a no-config server  (needs dist/)
 ```
 
 Every suite uses temporary config, state, notes, and fixtures (`$STACKMAP_CONFIG`,
@@ -117,7 +117,7 @@ Both wrappers accept only `[a-z0-9-]+.mjs` script names.
   other than 0 or 2, or prints unparseable output blocks the call instead of letting it through.
 - `scripts/hook-open <script>` (and `hook-open.cmd`) → **fails open, visibly** (exit 1 with a
   `systemMessage`). Wraps `freshness.mjs`, `house-rules.mjs`, `fetch-sanity.mjs`,
-  `audit-check.mjs`. Its entries must not set `onFailure`. plugin-test checks both.
+  `audit-check.mjs`, `plan-mode-import.mjs`. Its entries must not set `onFailure`. plugin-test checks both.
 
 `scripts/hook-lib.mjs` owns the wire protocol. Its helpers set `process.exitCode` and return; never
 call `process.exit()` after writing a decision. Stop blocks use top-level `{ "decision": "block", "reason" }`.
@@ -378,6 +378,26 @@ that isn't on disk yields `exists: false` with the candidate path.
   `malformedFiles` and makes `get()` throw; a leftover `.tmp-*` write is reported too.
 - Opening a child plan requires the parent task to resume at; there is no default (user decision).
   A handed-off plan closes only after its subagent delivers it (user decision).
+
+Plan-mode import (user decisions). An approved plan-mode plan is imported once into a stackmap plan;
+after that all work goes through the `plan_*` tools and the plan file is never synced or read again.
+- `plan-mode-import.mjs` (PostToolUse, matcher `^ExitPlanMode$`, through `hook-open`) never imports
+  and never blocks. It tells Claude to ask the user for the deliverable and gives the exact
+  `plan_create` arguments, including `plan_mode: {plan_file, sha256}`. No active plan means a root
+  plan; an active plan with exactly one `doing` task means a child of that task (`from_task`). With
+  none or several, or with no unchecked top-level checklist item, it says why and nothing is offered.
+- The approved text reaches the server through the plan file and its sha256, never hook state:
+  re-entering plan mode overwrites the same file, so `plan_create` re-reads it and refuses if the hash
+  differs. The hook first checks that the file's text equals `tool_response.plan`.
+- Tasks come only from `planModeTasks` in plan-store.mjs, used by both the hook and the server:
+  unchecked top-level `- [ ]` items (`-`, `*`, `+` at column 0) become tasks; indented lines under one
+  fold into its text; checked and empty items are reported as `notImported`, never imported (only the
+  user may mark a task `already_done`); fenced code is skipped. `tasks` with `plan_mode` is refused.
+- The plan records `source: {kind: "plan-mode", revisions: [{sha256, text, plan_file, at}]}`.
+- Not offered: a subagent's plan (`isAgent` or an `agent_id`) and a teammate's plan still waiting for
+  its lead (`awaitingLeaderApproval`); the user is told in a `systemMessage`. Payload fields seen in
+  Claude Code 2.1.231 (runtime) and 2.1.332 (its bundled source): `tool_response` holds `plan`,
+  `filePath` (absent when the plan wasn't saved to a file), `isAgent`, and optional flags.
 
 ### Ghidra: stackmap reads an export, and never runs Ghidra
 

@@ -13,7 +13,7 @@
  * reported by `list()` and makes `get()` throw; it is never skipped.
  */
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -280,6 +280,111 @@ export function openStore(dir = plansDir()) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Plan-mode import. An approved Claude Code plan-mode plan is imported once into a stackmap plan;
+// after that the plan file is never read again. The hook that offers the import and the server that
+// performs it both use these two functions, so they agree on the hash and on the tasks.
+
+/** A top-level checklist item: a bullet at column 0, a `[ ]`, `[x]` or `[X]` box, then its text. */
+const CHECKLIST_ITEM = /^[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/;
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})/;
+
+/**
+ * A plan file's bytes as text, and their sha256. The hash is over the bytes on disk, so it says
+ * whether the file still holds what was approved.
+ */
+export function readPlanFile(planFile) {
+  if (!str(planFile) || !isAbsolute(planFile)) throw new PlanError(`plan_file: expected an absolute path, got ${JSON.stringify(planFile)}`);
+  let bytes;
+  try {
+    bytes = readFileSync(planFile);
+  } catch (err) {
+    throw new PlanError(`plan file ${planFile} can't be read: ${err.message}`);
+  }
+  return { text: bytes.toString("utf8"), sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+/**
+ * The tasks in a plan's markdown: one per unchecked top-level checklist item (`- [ ]`, also with
+ * `*` or `+`, at column 0). The indented lines under an item (nested items, continuation text) are
+ * folded into its text. Checked items, and items with no text, are returned in `notImported` with
+ * their line number, never dropped: only the user may mark a task already_done. Lines inside a
+ * fenced code block are never items; a fence left open runs to the end, as in CommonMark.
+ */
+export function planModeTasks(text) {
+  if (typeof text !== "string") throw new PlanError("plan text: expected a string");
+  const tasks = [];
+  const notImported = [];
+  let item = null;
+  let fence = null;
+  const finish = () => {
+    if (!item) return;
+    const body = item.lines.slice();
+    while (body.length && body[0] === "") body.shift();
+    while (body.length && body.at(-1) === "") body.pop();
+    const indent = Math.min(...body.filter((l) => l !== "").map((l) => /^[ \t]*/.exec(l)[0].length));
+    const full = [item.first, ...body.map((l) => l.slice(indent))].filter((l, i) => i > 0 || l !== "").join("\n");
+    if (item.checked) notImported.push({ line: item.line, text: item.first || full, reason: "checked" });
+    else if (full === "") notImported.push({ line: item.line, text: "", reason: "empty" });
+    else tasks.push(full);
+    item = null;
+  };
+  text.split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.replace(/\s+$/, "");
+    if (fence) {
+      if (fence.inItem && item) item.lines.push(line);
+      const close = /^[ \t]*(`{3,}|~{3,})$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      return;
+    }
+    const opens = FENCE_OPEN.exec(line);
+    if (line === "") {
+      if (item) item.lines.push("");
+      return;
+    }
+    if (/^[ \t]/.test(line)) {
+      if (item) item.lines.push(line);
+      if (opens) fence = { char: opens[1][0], length: opens[1].length, inItem: Boolean(item) };
+      return;
+    }
+    finish();
+    if (opens) {
+      fence = { char: opens[1][0], length: opens[1].length, inItem: false };
+      return;
+    }
+    const m = CHECKLIST_ITEM.exec(line);
+    if (m) item = { line: i + 1, checked: m[1] !== " ", first: (m[2] ?? "").trim(), lines: [] };
+  });
+  finish();
+  return { tasks, notImported };
+}
+
+/** The tasks and `source` record for a plan created from `plan_mode: {plan_file, sha256}`. */
+function importPlanMode(planMode, at) {
+  if (!isPlainObject(planMode)) throw new PlanError(`plan_mode: expected {plan_file, sha256}, got ${JSON.stringify(planMode)}`);
+  const issues = [];
+  keysIn(planMode, "plan_mode", ["plan_file", "sha256"], [], issues);
+  if (!(typeof planMode.sha256 === "string" && /^[0-9a-f]{64}$/.test(planMode.sha256))) issues.push("plan_mode.sha256: expected a sha256 hex digest");
+  if (issues.length) throw new PlanError(issues.join("; "));
+  const { plan_file, sha256 } = planMode;
+  const file = readPlanFile(plan_file);
+  if (file.sha256 !== sha256) {
+    throw new PlanError(
+      `plan_mode: ${plan_file} has changed since the plan was approved (sha256 now ${file.sha256}, approved ${sha256}); nothing was created. ` +
+        "The file no longer holds the approved plan, so it can't be imported; it needs to be approved again.",
+    );
+  }
+  const { tasks, notImported } = planModeTasks(file.text);
+  if (tasks.length === 0) {
+    const checked = notImported.filter((n) => n.reason === "checked").length;
+    throw new PlanError(
+      `plan_mode: ${plan_file} has no unchecked top-level checklist item (\`- [ ] …\`) to become a task` +
+        `${checked ? ` (${checked} checked item(s) are never imported)` : ""}; nothing was created.`,
+    );
+  }
+  return { tasks, source: { kind: "plan-mode", revisions: [{ sha256, text: file.text, plan_file, at }] } };
+}
+
+// ---------------------------------------------------------------------------------------------
 // Lifecycle. Every operation takes the caller's identity, `{ session_id, agent_id }` (agent_id is
 // null in the main conversation), as stamped by the plan-identity hook. `now` is injectable so
 // tests can pin timestamps.
@@ -335,12 +440,20 @@ function checkDeliverableArg(deliverable) {
   if (issues.length) throw new PlanError(issues.join("; "));
 }
 
-function build(actor, { title, projects = [], deliverable, tasks = [] }, now) {
+function build(actor, { title, projects = [], deliverable, tasks, plan_mode }, now) {
   if (!str(title)) throw new PlanError("title: expected non-empty text");
   if (!(Array.isArray(projects) && projects.every(str))) throw new PlanError("projects: expected a list of project names");
   if (deliverable === undefined) throw new PlanError("deliverable: required ({kind: in-place | branch | document, …})");
   checkDeliverableArg(deliverable);
   const at = now.toISOString();
+  let source = { kind: "tool", revisions: [] };
+  let texts = tasks ?? [];
+  if (plan_mode !== undefined) {
+    if (tasks !== undefined) throw new PlanError("tasks: not accepted with plan_mode; the tasks come from the plan file's checklist");
+    const imported = importPlanMode(plan_mode, at);
+    texts = imported.tasks;
+    source = imported.source;
+  }
   return {
     format: 1,
     id: slug(title),
@@ -352,15 +465,18 @@ function build(actor, { title, projects = [], deliverable, tasks = [] }, now) {
     deliverable,
     executor: { kind: "main", agent_id: null, worktree: null, branch: null },
     owner: { session_id: actor.session_id, since: at },
-    source: { kind: "tool", revisions: [] },
-    tasks: newTasks(tasks, 1),
+    source,
+    tasks: newTasks(texts, 1),
     created: at,
     updated: at,
     closed: null,
   };
 }
 
-/** A new root plan, active for the caller's session. */
+/**
+ * A new root plan, active for the caller's session. With `plan_mode` (and never with `tasks`), the
+ * tasks come from an approved plan-mode file whose sha256 must still be the approved one.
+ */
 export function createPlan(store, actor, args, now = new Date()) {
   checkActor(actor);
   const current = activePlan(store, actor.session_id);

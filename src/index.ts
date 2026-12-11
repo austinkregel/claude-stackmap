@@ -57,14 +57,21 @@ const PLAN_TOOLS = [
     name: "plan_create",
     description:
       "Create a plan and make it this session's active plan. With no active plan this creates a root plan. With one, pass 'from_task' to open a child: " +
-      "the active plan is paused at that task and becomes active again when the child closes. Refused when a plan is active and 'from_task' is missing.",
+      "the active plan is paused at that task and becomes active again when the child closes. Refused when a plan is active and 'from_task' is missing. " +
+      "With 'plan_mode', imports an approved plan-mode plan once: its unchecked top-level checklist items become the tasks, and the plan file is not read again.",
     inputSchema: {
       type: "object",
       properties: {
         ...STAMP_ARG,
         title: { type: "string", description: "What the plan delivers." },
         deliverable: DELIVERABLE_ARG,
-        tasks: { type: "array", items: { type: "string" }, description: "Steps, in order. More can be added with plan_add_task." },
+        tasks: { type: "array", items: { type: "string" }, description: "Steps, in order. More can be added with plan_add_task. Not with plan_mode." },
+        plan_mode: {
+          type: "object",
+          description:
+            'Import an approved plan-mode plan: {"plan_file": "<absolute path>", "sha256": "<hex>"}, as given by the stackmap plan-mode-import hook. ' +
+            "Refused if the file's sha256 has changed since approval, if it has no unchecked top-level checklist item, or with 'tasks'.",
+        },
         projects: { type: "array", items: { type: "string" }, description: "stackmap project names the plan touches." },
         from_task: { type: "string", description: "Opens a child of the active plan: its task (e.g. t3) to resume at when the child closes. Refused when the session has no active plan." },
       },
