@@ -220,6 +220,11 @@ export interface IndexedAdapter {
   readonly functions: FunctionLookup | null;
   readonly types: TypeLookup | null;
   readonly xref: XrefSearch | null;
+  /**
+   * Release what the adapter holds open, such as database handles. The registry calls it when the
+   * adapter is evicted or rebuilt. A closed adapter refuses further lookups rather than reopening.
+   */
+  close(): void;
 }
 
 export type Capability = Exclude<keyof IndexedAdapter, "id" | "stats">;

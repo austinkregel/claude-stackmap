@@ -80,6 +80,12 @@ export function getAdapter(config: Config, cfg: IndexConfig): IndexedAdapter {
   const fingerprint = JSON.stringify({ roots, adapter: cfg.adapter, include: cfg.include ?? null, exclude: cfg.exclude ?? null, options: cfg.options, globalExclude: config.globalExclude });
   const cached = cache.get(cfg.name);
   if (cached && cached.fingerprint === fingerprint) return cached.adapter;
+  if (cached) {
+    // Rebuilt from a changed config: the old adapter's handles are released, so a reindex can replace
+    // its files (Windows refuses to rename over or delete a file that is still open).
+    cached.adapter.close();
+    cache.delete(cfg.name);
+  }
 
   const main = roots[0]!;
   let wanted: AdapterId;
@@ -116,6 +122,8 @@ export function requireCapability<C extends Capability>(adapter: IndexedAdapter,
   return provided as NonNullable<IndexedAdapter[C]>;
 }
 
+/** Close every cached adapter and forget them, so the next query rebuilds each from disk. */
 export function clearAdapterCache() {
+  for (const { adapter } of cache.values()) adapter.close();
   cache.clear();
 }
