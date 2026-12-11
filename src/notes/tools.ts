@@ -99,6 +99,8 @@ export function noteWrite(store: NoteStore, args: any, rootsFor: RootsFor, funct
   const supersedes = supersedesArg ?? existing?.supersedes ?? [];
   const unknown = supersedes.filter((old) => old !== id && !store.exists(checkId(old)));
   if (unknown.length) throw new Error(`note_write: 'supersedes' names note(s) that don't exist: ${unknown.join(", ")}; nothing was written.`);
+  // Each is rewritten below, so one that can't be must be refused before anything is written.
+  for (const old of supersedes) if (old !== id) store.getForUpdate(old);
 
   const repo = repoOf(repoArg, existing);
   const stamped = functions?.length ? stampFunctions(functions, functionsFor(repo)) : null;
