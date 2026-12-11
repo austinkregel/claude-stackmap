@@ -296,8 +296,9 @@ To add a stack:
 
 Detection is first match in `FACTORIES` order, then the `PLANNED` markers.
 
-**Capabilities are declared, never assumed.** An `IndexedAdapter` names every capability (today
-`resolve`), with `null` when the adapter lacks it. Tools get one through `requireCapability`, which
+**Capabilities are declared, never assumed.** An `IndexedAdapter` names every capability (`resolve`,
+`functions`, `types`, `data`, `xref`), with `null` when the adapter lacks it: Laravel has no `functions`,
+`types` or `data`, and Ghidra has no `resolve`. Tools get one through `requireCapability`, which
 fails naming the tool, the index, the adapter, and the capability. The config and the tool surface
 are stack-neutral. `index.ts`'s resolve and bindings descriptions, and its edge-count sum, are
 PHP-specific because Laravel is the only `resolve` provider; keep new tools stack-neutral.
@@ -406,19 +407,33 @@ project runs `ghidra_scripts/StackmapExport.java` itself, read-only, and stackma
 it writes. plugin-test enforces this: the script must be the only Java file shipped and must call none
 of Ghidra's mutators.
 
-- **Format lockstep.** `FORMAT_VERSION` in the script must equal the one in
+- **Format lockstep.** `FORMAT_VERSION` (now 3) in the script must equal the one in
   `src/adapters/ghidra/format.ts`; plugin-test reads both from source. Bump it whenever the export's
   shape changes — an export of another version is refused with both numbers, never read halfway.
 - **The export.** One JSON file per program, written beside the `.gpr` through a temporary file and a
   rename. Addresses are hex strings. `strings` holds defined strings **and** NUL-terminated printable
   runs Ghidra never defined (`undefined_string_min_length`, 4): the PS3 `VZ.WAD` case is only findable
-  through those. Long sections (`instructions`, `functions`, `strings`, `pointer_hits`, `types`,
-  `memory_blocks`) are top-level arrays so a reader can stream them.
+  through those. Long sections (`ROW_SECTIONS` in `format.ts`) are top-level arrays so a reader can
+  stream them, and every section and value key is required: a missing one is an error, because an
+  absent section would otherwise read as an empty one.
+- **What the analyst wrote.** `types` holds composites, then enums (values as decimal strings, since a
+  JSON number can't hold a 64-bit value exactly) and typedefs. `data` holds every label that isn't on an
+  instruction, dynamic ones included, with the item's rendered value and every reference to an address
+  it covers and from one; `comments` holds every comment of every kind, in memory and on
+  external symbols; commented addresses in neither are counted and reported. What `data` leaves out (labels on
+  instructions, external symbols, unlabeled defined data) is counted in `counts` and reported when a
+  lookup finds nothing.
+- **Comments are shown once.** A repeatable comment appears only at its own address, marked, never at
+  each reference to it (user decision: repeating it wastes tokens). `related_comments: true` on
+  `stackmap_get_function` and `stackmap_get_data` is how an agent asks for the comments at what an item
+  references, and for data what references it.
+- **The value is exported whole** and cut per call by `max_bytes`, with the cut reported. Struct and array
+  values are rendered from their components, because Ghidra's own rendering of them is empty.
 - **Never parse an export whole.** `stream.ts` hands over one array element at a time; `index-build.ts`
   turns it into SQLite beside the export (`<export>.sqlite`). Measured on a 29k-function program: the
   export is 201 MB, `JSON.parse` of it costs 1.2 GB, and the streaming index build costs 6.5 s and
-  327 MB. Bump `INDEX_VERSION` when the tables change; the index records the export's size and mtime
-  and is rebuilt when either differs.
+  327 MB. Bump `INDEX_VERSION` (now 3) when the tables change; the index records the export's size and
+  mtime and is rebuilt when either differs.
 - **Staleness is the program's own database file**, the newest `db.<N>.gbf` in the folder that
   `idata/~index.dat` maps its file id to. **Do not compare timestamps across the project:** a read-only
   open (which is how an export is produced) rewrites the project's index files, so that would mark
