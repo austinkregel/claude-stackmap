@@ -5,9 +5,23 @@ export type AdapterId = "laravel" | "ghidra" | "phoenix" | "node";
 /**
  * What a given edge is evidence of. These answer different questions and must not be
  * conflated: a container binding says what the container hands you, a declaration says what
- * the language guarantees, a contextual binding applies only while resolving one class.
+ * the language guarantees, a contextual binding applies only while resolving one class, and an
+ * extension wraps whatever the container resolves for an abstract in a decorator.
  */
-export type EdgeKind = "container" | "contextual" | "declaration";
+export type EdgeKind = "container" | "contextual" | "declaration" | "extension";
+
+/** How long the container keeps what it resolves for a container binding. */
+export type Lifetime = "bind" | "singleton" | "scoped";
+
+/** One class (or binding name) put in a container tag by a `tag()` call. */
+export interface TagMembership {
+  tag: string;
+  member: string;
+  /** The root the declaring file is grouped under; `declaredIn` is relative to it. */
+  root: string;
+  declaredIn: string;
+  declaredLine: number;
+}
 
 /**
  * One root of a project: its main root, or an alias. `path` is the real path (symlinks resolved),
@@ -53,6 +67,15 @@ export interface ResolutionEdge {
   computedAbstract?: boolean;
   /** Set when the edge was derived (e.g. by expanding an iterated const) rather than written. */
   inferredFrom?: string;
+  /** Container edges only: bind (a new instance per resolve), singleton, or scoped. */
+  lifetime?: Lifetime;
+  /** `#[Bind(..., environments: [...])]` only: the environments the binding applies in, as written. */
+  environments?: string[];
+  /**
+   * Contextual edges that give a container tag (`giveTagged('x')`, `#[Tag('x')]`) only: the scanned
+   * `tag()` calls that put something in that tag.
+   */
+  tagMembers?: TagMembership[];
 }
 
 export interface SymbolHit {
@@ -73,6 +96,10 @@ export interface SymbolHit {
   injections: ResolutionEdge[];
   /** Contextual edges where this symbol is the injected dependency or the given concrete. */
   injectedInto: ResolutionEdge[];
+  /** Extension edges where this symbol is the abstract: `extend()` decorators applied when it resolves. */
+  extensions: ResolutionEdge[];
+  /** The container tags this symbol is put in, each with its `tag()` call site. */
+  tags: TagMembership[];
   /**
    * Anything that could make an empty result above misleading — runtime-computed binding
    * sites, skipped lookalike calls, uncovered directories. An empty edge list plus an empty
@@ -103,7 +130,7 @@ export interface StackAdapter {
   resolveSymbol(name: string): SymbolHit;
   /**
    * The abstraction -> implementation table for this project. Defaults to the binding table
-   * (container + contextual); pass kinds explicitly to include declaration edges.
+   * (container + contextual + extension); pass kinds explicitly to include declaration edges.
    */
   resolutionTable(kinds?: EdgeKind[]): ResolutionEdge[];
   /** Cheap counts for `stackmap_indexes`. */
