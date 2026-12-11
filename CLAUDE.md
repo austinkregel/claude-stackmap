@@ -279,6 +279,12 @@ real paths and rules, adapter, include, exclude, options, globalExclude), so a c
 the next query. `clearAdapterCache()` (called by `stackmap_indexes`) also rebuilds, which is what
 re-reads changed source files.
 
+Every `IndexedAdapter` has `close()`, which releases what it holds open (the Ghidra adapter's SQLite
+indexes). The registry closes an adapter when a config change replaces it and in
+`clearAdapterCache()`, and a closed adapter refuses lookups rather than reopening. Tests close every
+adapter they create: Windows refuses to delete or rename over a file that is still open, so a leaked
+handle breaks sandbox cleanup and a reindex.
+
 ### Projects, roots, and scope
 
 An index entry is a **project**: its `root` (which owns the index) plus `aliases`, each an extra root
