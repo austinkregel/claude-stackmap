@@ -222,6 +222,23 @@ not.**
 
 Reports `exists: false` when PSR-4 resolves a path that isn't on disk.
 
+**Alongside an LSP plugin.** Claude Code's `LSP` tool can find the implementations of an interface,
+and for PHP the official [`php-lsp`](https://code.claude.com/docs/en/plugins/code-intelligence.md)
+plugin runs [Intelephense](https://intelephense.com/) for it.
+- Intelephense lists "Find all implementations" as a premium (paid) feature. `subtypes` and
+  `supertypes` here need no license.
+- None of the `LSP` tool's listed operations (definitions, references, type information, symbols,
+  implementations, call hierarchies) reports container, contextual, or extension edges.
+- stackmap ships no LSP server of its own. Claude Code gives each file extension one server: when
+  two enabled servers claim `.php`, the first registered handles those files and the other isn't
+  used.
+
+To install php-lsp, install the binary with `npm install -g intelephense` (from the
+[plugin's README](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/php-lsp)),
+then enter `/plugin install php-lsp@claude-plugins-official` at Claude Code's prompt. For the VS
+Code extension or the desktop app, see
+[Code intelligence plugins](https://code.claude.com/docs/en/plugins/code-intelligence.md).
+
 ### `stackmap_bindings`
 `{ scope?, kind?, filter?, limit?, offset? }` → the resolution table as
 `abstract → concrete → root/declaringFile:line`, each edge tagged with its `index` (project) and
