@@ -445,7 +445,10 @@ When you approve a plan in Claude Code's plan mode, the `plan-mode-import` hook 
   it. The plan records the approved text as `source: {kind: "plan-mode", revisions: [...]}`.
 - The hook never blocks. A payload missing what it needs, a plan file that doesn't match the approved
   plan, or an unreadable plan store is shown to you in a message. A subagent's plan, and a teammate's
-  plan still waiting for its lead, are not offered; you are told so.
+  plan still waiting for its lead, are not offered; you are told so. A Claude Code host that doesn't
+  save the approved plan to a file (Claude Code 2.1.332 has such a mode, apparently for hosts with no
+  local disk) leaves nothing for the server to check, so nothing is imported there either; you are told
+  so, and nothing is imported from the plan text alone.
 
 ## Guards
 
