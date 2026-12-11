@@ -110,17 +110,20 @@ try {
   console.log("\n-- fetch-sanity.mjs: warns on a success that isn't one --");
   {
     const fetched = (tool_response) => ({ hook_event_name: "PostToolUse", tool_name: "WebFetch", tool_input: { url: "https://example.test/a" }, tool_response });
-    const real = "genuine article content that is comfortably past the minimum length. ".repeat(5);
+    const real = "genuine article content about the topic that was asked for. ".repeat(5);
 
     let r = run("fetch-sanity.mjs", fetched({ content: "Please sign in to continue reading this article." }));
     check("login wall warns Claude (exit 2)", r.status === 2, `exit ${r.status}`);
-    check("login wall names the url and says not to conclude from it", /example\.test/.test(r.stderr) && /Do NOT state conclusions/.test(r.stderr));
+    check("login wall names the url and says to check before concluding", /example\.test/.test(r.stderr) && /before drawing conclusions/.test(r.stderr), r.stderr);
 
     r = run("fetch-sanity.mjs", fetched({ content: real }));
     check("genuine content passes quietly", r.status === 0 && r.stderr.trim() === "", `exit ${r.status}`);
 
-    r = run("fetch-sanity.mjs", fetched({ content: "tiny" }));
-    check("a suspiciously short body warns", r.status === 2, `exit ${r.status}`);
+    r = run("fetch-sanity.mjs", fetched({ content: "The page lists version 4.2." }));
+    check("a short answer with no marker passes quietly", r.status === 0 && r.stderr.trim() === "", `exit ${r.status}: ${r.stderr}`);
+
+    r = run("fetch-sanity.mjs", { hook_event_name: "PostToolUse", tool_name: "mcp__x64dbg__read_memory", tool_input: { address: "0x7FF6A0001000", size: 16 }, tool_response: "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 E8 00 00" });
+    check("a short memory read passes quietly", r.status === 0 && r.stderr.trim() === "", `exit ${r.status}: ${r.stderr}`);
 
     r = run("fetch-sanity.mjs", fetched({ content: `${real} Are you a robot?` }));
     check("a bot check inside a long body still warns", r.status === 2, `exit ${r.status}`);
