@@ -83,7 +83,7 @@ write(pkg, "src/Ledger.php", "<?php\nnamespace Pkg;\ninterface Ledger {}\n");
 write(pkg, "src/Providers/LedgerProvider.php", "<?php\nnamespace Pkg\\Providers;\nclass LedgerProvider { public function register(): void { $this->app->bind(\\Pkg\\Ledger::class, \\App\\Services\\Invoice::class); } }\n");
 // A second project.
 write(otherRepo, "composer.json", LARAVEL({ "Other\\": "app/" }));
-write(otherRepo, "app/Providers/OtherProvider.php", "<?php\nnamespace Other\\Providers;\nclass OtherProvider { public function register(): void { $this->app->bind(\\Other\\A::class, \\Other\\B::class); } }\n");
+write(otherRepo, "app/Providers/OtherProvider.php", "<?php\nnamespace Other\\Providers;\nclass OtherProvider { public function register(): void { $this->app->bind(\\Other\\A::class, \\Other\\B::class); $this->app->extend(\\Other\\A::class, fn ($a) => $a); } }\n");
 
 // A Ghidra project as the adapter reads one: a .gpr, the program database its staleness check reads,
 // and one export written by hand (stackmap never runs Ghidra, so a fixture is just JSON).
@@ -211,11 +211,16 @@ try {
     check("limit and offset page through the table", r.body?.returned === 1 && r.body?.edges?.length === 1 && r.body?.offset === 4, r.show);
 
     r = await call("stackmap_bindings", { scope: ["fixture", "other"] });
-    check("a scope of two projects reports totals per project", r.body?.scope?.join() === "fixture,other" && r.body?.totalByIndex?.fixture === 4 && r.body?.totalByIndex?.other === 1 && r.body?.total === 5, r.show);
+    check("a scope of two projects reports totals per project", r.body?.scope?.join() === "fixture,other" && r.body?.totalByIndex?.fixture === 4 && r.body?.totalByIndex?.other === 2 && r.body?.total === 6, r.show);
     r = await call("stackmap_bindings", { scope: ["fixture", "other"], offset: 4, limit: 1 });
     check("paging crosses from one project into the next", r.body?.edges?.length === 1 && r.body.edges[0].index === "other" && r.body.edges[0].abstract === "Other\\A", r.show);
     r = await call("stackmap_resolve", { symbol: "Other\\A", scope: ["other", "fixture"] });
     check("resolve returns one result per project, in scope order", r.body?.results?.map((x) => x.index).join() === "other,fixture" && r.body.results[0].implementedBy?.length === 1 && r.body.results[1].implementedBy?.length === 0, r.show);
+    check("an extend() decorator is in its own field, with a lifetime on the binding beside it",
+      r.body?.results?.[0]?.extensions?.length === 1 && r.body.results[0].extensions[0].via === "container:extend" && r.body.results[0].extensions[0].concrete === null &&
+        r.body.results[0].implementedBy[0].lifetime === "bind" && Array.isArray(r.body.results[0].tags), r.show);
+    r = await call("stackmap_bindings", { scope: ["other"], kind: "extension" });
+    check("kind=extension returns extension edges only", r.body?.total === 1 && r.body?.edges?.[0]?.kind === "extension" && r.body.edges[0].abstract === "Other\\A", r.show);
 
     console.log("\n-- rejected calls --");
     r = await call("stackmap_bindings", { kind: "nonsense" });
