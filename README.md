@@ -184,7 +184,7 @@ creates the first resolution candidate when none exists. The JSON is edited as w
 
 ### `stackmap_resolve`
 `{ symbol, scope? }` → per project, `files` (every place the symbol's source may live, each with its
-`root`, root-relative `path`, and `exists`) plus every edge, in six separate fields:
+`root`, root-relative `path`, and `exists`) plus every edge, in seven separate fields:
 
 | Field | Source | Answers |
 |---|---|---|
@@ -192,12 +192,28 @@ creates the first resolution candidate when none exists. The JSON is edited as w
 | `implements` | container bindings, concrete side | what this class is registered as |
 | `subtypes` | PHP `extends`/`implements` | what actually implements this interface |
 | `supertypes` | PHP `extends`/`implements` | what this class extends/implements |
-| `injections` | `when(X)->needs(…)->give(…)` | what gets injected into X |
+| `injections` | `when(X)->needs(…)->give(…)`, `#[Give]` and contextual attributes on X's constructor | what gets injected into X |
 | `injectedInto` | same, other side | where this type/parameter is injected |
+| `extensions` | `$this->app->extend(X, …)` | which decorators wrap X when it resolves |
 
-Plus `caveats`: runtime-computed binding sites, skipped lookalike calls, and the directories that
-were scanned. **An empty list plus an empty `caveats` is a real negative; an empty list with
-caveats is not.**
+Container bindings are read from container calls (`bind`, `bindIf`, `singleton`, `singletonIf`,
+`scoped`, `scopedIf`, `instance`), from a service provider's `public $bindings` / `public $singletons`
+(the class must extend `Illuminate\Support\ServiceProvider` directly or through scanned parents), and
+from `#[Bind]` / `#[BindWhen]` on a class or interface. A class or interface carrying only
+`#[Singleton]` or `#[Scoped]` is bound to itself. Each container edge has a `lifetime`: `bind`,
+`singleton` (also `instance()`, `$singletons`, and `#[Singleton]` on the declaration), or `scoped`.
+A contextual attribute is one in `Illuminate\Container\Attributes\` or a scanned class implementing
+`Illuminate\Contracts\Container\ContextualAttribute`; only constructor parameters are read, and the
+edge needs the parameter's declared class.
+
+`tags` lists the container tags a `tag()` call puts the symbol in, each with its call site.
+
+Plus `caveats`: runtime-computed binding sites, skipped lookalike calls, the directories that were
+scanned, and the sites read but not turned into edges: `$bindings`/`$singletons` on a class whose
+ancestry leaves the scanned code, constructor-parameter attributes that can't be classified,
+contextual attributes on a parameter without a class type or outside a named class, and `tag()` calls
+with a computed class or tag. **An empty list plus an empty `caveats` is a real negative; an empty
+list with caveats is not.**
 
 Reports `exists: false` when PSR-4 resolves a path that isn't on disk.
 
@@ -210,9 +226,10 @@ that couldn't answer. `kind` selects what to return:
 
 | `kind` | Returns |
 |---|---|
-| `bindings` (default) | container + contextual |
+| `bindings` (default) | container + contextual + extension |
 | `container` | global bindings only |
-| `contextual` | `when`/`needs`/`give` overrides only — each carries a `context` |
+| `contextual` | `when`/`needs`/`give` overrides and constructor-parameter attributes only — each carries a `context` |
+| `extension` | `extend()` decorators only — `concrete` is null, the decorator is a closure |
 | `declaration` | PHP `extends`/`implements` edges |
 | `all` | everything |
 
@@ -226,6 +243,10 @@ Edge flags:
   holds the source text, not a name you can look up.
 - `inferredFrom` — the edge was derived, not written literally at the call site. Currently only
   from expanding a `foreach` over a class-const array declared in the same file.
+- `lifetime` — container edges: `bind`, `singleton`, or `scoped`.
+- `environments` — `#[Bind(…, environments: […])]`: the environments it applies in, as written.
+- `tagMembers` — a contextual edge that gives a tag (`giveTagged('x')`, `#[Tag('x')]`): every scanned
+  `tag()` call that puts something in it.
 
 ### `stackmap_get_function`
 `{ name | address, scope?, limit?, disassembly? }` → per project, the matching compiled functions from
@@ -596,8 +617,10 @@ start is stated in the freshness context.
   but has no declaration of its own, and a class outside `include` is invisible. `caveats` states
   which directories were scanned.
 - **Receiver detection is a whitelist.** `$this->app`, `$app`, `$container`, `$this->container`,
-  `app()`, the `App` facade, and `Container::getInstance()`. Anything else is skipped and counted
-  in `skippedNonContainerCalls`.
+  `app()`, the `App` facade, and `Container::getInstance()`, for binding calls, `when()`, `extend()`,
+  and `tag()`. Anything else is skipped and counted in `skippedNonContainerCalls`.
+- **Attributes are read on declarations and constructor parameters only.** A contextual attribute on
+  a method parameter (resolved by `Container::call`) is not read.
 - **PSR-4 only.** Classmap-autoloaded files resolve only if they also sit under a PSR-4 prefix.
 - **Static, not runtime.** Conditionally registered bindings are reported as declared, without
   evaluating the condition.
