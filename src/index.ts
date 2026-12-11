@@ -236,7 +236,8 @@ const TOOLS = [
       "contextual overrides (when()->needs()->give() and #[Give]/contextual constructor-parameter attributes, which carry a `context` — the class being resolved; a tag given carries `tagMembers`) plus " +
       "extend() decorators (kind 'extension', concrete null). " +
       "Pass kind='declaration' for PHP extends/implements edges, kind='contextual' to answer 'what gets injected into X', or kind='extension' for decorators. " +
-      "Edges with `computedAbstract: true` are sites whose abstract is decided at runtime; `inferredFrom` marks an edge derived from an iterated const rather than written literally.",
+      "Edges with `computedAbstract: true` are sites whose abstract is decided at runtime; `inferredFrom` marks an edge derived from an iterated const rather than written literally. " +
+      "`caveats` gives each project's counts of sites read but not turned into edges; stackmap_resolve on a class names the ones in it.",
     inputSchema: {
       type: "object",
       properties: {
@@ -554,7 +555,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const limit = countArg("stackmap_bindings", "limit", args.limit, 100, 1);
       const offset = countArg("stackmap_bindings", "offset", args.offset, 0, 0);
       const needle = stringArg("stackmap_bindings", "filter", args.filter)?.toLowerCase() ?? null;
-      const outcomes = acrossScope(config, scope, (adapter, idx) => requireCapability(adapter, "resolve", idx.name, "stackmap_bindings").resolutionTable(kinds));
+      const outcomes = acrossScope(config, scope, (adapter, idx) => {
+        const resolve = requireCapability(adapter, "resolve", idx.name, "stackmap_bindings");
+        return { table: resolve.resolutionTable(kinds), caveats: resolve.tableCaveats() };
+      });
+      const tableCaveats: string[] = [];
 
       const totalByIndex: Record<string, number> = {};
       const matchedByIndex: Record<string, number> = {};
@@ -565,14 +570,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           errors.push(o);
           continue;
         }
-        totalByIndex[o.index] = o.value.length;
+        totalByIndex[o.index] = o.value.table.length;
+        tableCaveats.push(...o.value.caveats.map((c) => `${o.index}: ${c}`));
         const hits = needle
-          ? o.value.filter((e) =>
+          ? o.value.table.filter((e) =>
               e.abstract.toLowerCase().includes(needle) ||
               (e.concrete?.toLowerCase().includes(needle) ?? false) ||
               (e.context?.toLowerCase().includes(needle) ?? false) ||
               e.declaredIn.toLowerCase().includes(needle))
-          : o.value;
+          : o.value.table;
         matchedByIndex[o.index] = hits.length;
         matched.push(...hits.map((e) => ({ index: o.index, ...e })));
       }
@@ -581,7 +587,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return text({
         scope: scope.map((s) => s.name),
         kind: kindArg,
-        caveats,
+        caveats: [...caveats, ...tableCaveats],
         errors,
         total: Object.values(totalByIndex).reduce((a, b) => a + b, 0),
         totalByIndex,
