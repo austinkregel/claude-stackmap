@@ -1,5 +1,6 @@
+import { isAbsolute } from "node:path";
 import * as store from "../../scripts/plan-store.mjs";
-import type { Actor, Deliverable, Plan, PlanStore, Task } from "../../scripts/plan-store.mjs";
+import type { Actor, Deliverable, Plan, PlanModeRef, PlanStore, Task } from "../../scripts/plan-store.mjs";
 import { booleanArg, countArg, show, stringArg, stringListArg } from "../args.js";
 
 /**
@@ -50,6 +51,21 @@ function deliverableArg(tool: string, value: unknown): Deliverable {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${tool}: 'deliverable' must be an object, got ${show(value)}.`);
   // The store validates the shape and names every problem.
   return value as Deliverable;
+}
+
+const SHA256 = /^[0-9a-f]{64}$/;
+
+/** `plan_mode`: an object with exactly `plan_file` (absolute path) and `sha256` (hex digest), undefined when absent. */
+function planModeArg(tool: string, value: unknown): PlanModeRef | undefined {
+  if (value === undefined) return undefined;
+  const bad = () => new Error(`${tool}: 'plan_mode' must be {"plan_file": "<absolute path>", "sha256": "<64 hex digits>"}, got ${show(value)}.`);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw bad();
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v).sort().join();
+  if (keys !== "plan_file,sha256") throw bad();
+  if (typeof v.plan_file !== "string" || !isAbsolute(v.plan_file)) throw bad();
+  if (typeof v.sha256 !== "string" || !SHA256.test(v.sha256)) throw bad();
+  return { plan_file: v.plan_file, sha256: v.sha256 };
 }
 
 const openTasks = (p: Plan) => p.tasks.filter((t) => !store.FINAL_STATES.includes(t.state));
@@ -105,17 +121,23 @@ export function planStatus(s: PlanStore, args: any) {
 export function planCreate(s: PlanStore, args: any) {
   const T = "plan_create";
   const who = stamp(T, args._stackmap);
+  const plan_mode = planModeArg(T, args.plan_mode);
+  const tasks = stringListArg(T, "tasks", args.tasks);
+  if (plan_mode !== undefined && tasks !== undefined) {
+    throw new Error(`${T}: 'tasks' can't be given with 'plan_mode'; the tasks come from the plan file's unchecked top-level checklist items.`);
+  }
   const input = {
     title: requireString(T, "title", args.title),
     projects: stringListArg(T, "projects", args.projects),
     deliverable: deliverableArg(T, args.deliverable),
-    tasks: stringListArg(T, "tasks", args.tasks),
+    tasks,
+    plan_mode,
   };
   const from_task = stringArg(T, "from_task", args.from_task);
   // The store decides whether a plan may open here; this only routes to the right operation.
   if (from_task === undefined) {
     const plan = store.createPlan(s, actorOf(who), input);
-    return { created: plan.id, plan };
+    return { created: plan.id, plan, ...imported(plan) };
   }
   const r = store.createChild(s, actorOf(who), { ...input, from_task });
   return {
@@ -123,6 +145,17 @@ export function planCreate(s: PlanStore, args: any) {
     plan: r.plan,
     paused: { id: r.parent.id, resume_at: r.parent.resume_at },
     note: `When "${r.plan.id}" closes, "${r.parent.id}" becomes active again at task ${r.parent.resume_at}.`,
+    ...imported(r.plan),
+  };
+}
+
+/** For a plan-mode import: the checklist items that didn't become tasks, read from the recorded text. */
+function imported(p: Plan) {
+  if (p.source.kind !== "plan-mode") return {};
+  const { notImported } = store.planModeTasks(p.source.revisions[0].text);
+  return {
+    notImported,
+    importNote: "Imported once: the plan file is not read again. Track the work with the plan_* tools. Checked items aren't tasks; only the user may mark a task already_done.",
   };
 }
 
