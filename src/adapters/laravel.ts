@@ -4,7 +4,7 @@ import type { IndexConfig } from "../config.js";
 import { readPsr4, symbolToFiles, type Psr4Map } from "../php/psr4.js";
 import {
   extractBindings, CONTAINER_ATTRIBUTES_NS,
-  type Binding, type ConstructorParam, type ContextualBinding, type ExtensionSite, type ExtractResult, type PropertyBindings, type SkippedCall,
+  type AttributedParam, type Binding, type ContextualBinding, type ExtensionSite, type ExtractResult, type PropertyBindings, type SkippedCall,
 } from "../php/bindings.js";
 import { extractDeclarations, type Declaration } from "../php/declarations.js";
 import { walkFiles } from "./walk.js";
@@ -50,6 +50,8 @@ interface RootCounts {
 interface Unread {
   site: string;
   what: string;
+  /** The named class the site is in, so a resolve of that class can name it; null when the site is in none. */
+  scope: string | null;
 }
 
 interface Built {
@@ -71,8 +73,11 @@ interface Built {
   undeterminedProperties: Unread[];
   /** Constructor-parameter attributes whose class can't be shown to be, or not to be, contextual. */
   undeterminedAttributes: Unread[];
-  /** Contextual attributes on a constructor parameter whose declared type is not a single class. */
-  contextualWithoutClassType: Unread[];
+  /**
+   * Attributes on a method, function, or closure parameter that are contextual, or can't be shown not to
+   * be. The container resolves them only when it calls that function, so they are not edges.
+   */
+  methodParamAttributes: Unread[];
   /** Attributes on a constructor of an anonymous class, a trait, an interface, or outside any type. */
   unownedAttributes: Unread[];
 }
@@ -212,7 +217,7 @@ class LaravelAdapter implements StackAdapter {
     const computedTagCalls: Unread[] = [];
     const undeterminedProperties: Unread[] = [];
     const undeterminedAttributes: Unread[] = [];
-    const contextualWithoutClassType: Unread[] = [];
+    const methodParamAttributes: Unread[] = [];
     const unownedAttributes: Unread[] = [];
     const tagged: Array<{ edge: ResolutionEdge; tag: string }> = [];
     const site = (s: RootState, file: string, line: number) => `${join(s.root.path, file)}:${line}`;
@@ -222,7 +227,7 @@ class LaravelAdapter implements StackAdapter {
       for (const p of r.properties) {
         const why = this.providerCheck(p, reaches, isProvider);
         if (why === null) for (const b of p.entries) edges.push(this.toEdge(b, s));
-        else if (why !== "not a provider") undeterminedProperties.push({ site: site(s, p.file, p.line), what: `$${p.property} on ${p.owner}: ${why}` });
+        else if (why !== "not a provider") undeterminedProperties.push({ site: site(s, p.file, p.line), what: `$${p.property} on ${p.owner}: ${why}`, scope: p.owner });
       }
       for (const c of r.contextual) {
         const edge = this.toContextualEdge(c, s);
@@ -230,21 +235,21 @@ class LaravelAdapter implements StackAdapter {
         if (c.tag !== undefined) tagged.push({ edge, tag: c.tag });
       }
       for (const p of r.params) {
-        this.paramEdges(p, s, reaches, isContextual, {
+        this.paramEdges(p, reaches, isContextual, {
           edge: (c) => {
             const edge = this.toContextualEdge(c, s);
             edges.push(edge);
             if (c.tag !== undefined) tagged.push({ edge, tag: c.tag });
           },
-          undetermined: (u, what) => undeterminedAttributes.push({ site: site(s, p.file, u.line), what }),
-          withoutClassType: (u, what) => contextualWithoutClassType.push({ site: site(s, p.file, u.line), what }),
-          unowned: (u, what) => unownedAttributes.push({ site: site(s, p.file, u.line), what }),
+          undetermined: (u, what) => undeterminedAttributes.push({ site: site(s, p.file, u.line), what, scope: p.scope }),
+          methodParam: (u, what) => methodParamAttributes.push({ site: site(s, p.file, u.line), what, scope: p.scope }),
+          unowned: (u, what) => unownedAttributes.push({ site: site(s, p.file, u.line), what, scope: p.scope }),
         });
       }
       for (const x of r.extensions) edges.push(this.toExtensionEdge(x, s));
       for (const t of r.tags) {
         for (const tag of t.tags) for (const member of t.members) tags.push({ tag, member, root: s.root.path, declaredIn: t.file, declaredLine: t.line });
-        if (t.computed !== null) computedTagCalls.push({ site: site(s, t.file, t.line), what: t.computed });
+        if (t.computed !== null) computedTagCalls.push({ site: site(s, t.file, t.line), what: t.computed, scope: null });
       }
     }
 
@@ -272,7 +277,7 @@ class LaravelAdapter implements StackAdapter {
       computedTagCalls,
       undeterminedProperties,
       undeterminedAttributes,
-      contextualWithoutClassType,
+      methodParamAttributes,
       unownedAttributes,
     };
     return this.cache;
@@ -296,39 +301,47 @@ class LaravelAdapter implements StackAdapter {
   /**
    * The contextual edge for one attributed constructor parameter. The container uses the first
    * contextual attribute on a parameter (Util::getContextualAttributeFromDependency), so later ones are
-   * named in the edge's note rather than given edges of their own.
+   * named in the edge's note rather than given edges of their own. A parameter whose declared type is not
+   * a single class is recorded by name (`$name`, needsKind "variable"), as `needs('$name')` is. Contextual
+   * attributes on any other function's parameters are counted, never edges.
    */
   private paramEdges(
-    p: ConstructorParam,
-    s: RootState,
+    p: AttributedParam,
     reaches: (n: string, t: (n: string) => boolean, i: boolean) => Reach,
     isContextual: (n: string) => boolean,
     out: {
       edge: (c: ContextualBinding) => void;
-      undetermined: (u: ConstructorParam["attributes"][number], what: string) => void;
-      withoutClassType: (u: ConstructorParam["attributes"][number], what: string) => void;
-      unowned: (u: ConstructorParam["attributes"][number], what: string) => void;
+      undetermined: (u: AttributedParam["attributes"][number], what: string) => void;
+      methodParam: (u: AttributedParam["attributes"][number], what: string) => void;
+      unowned: (u: AttributedParam["attributes"][number], what: string) => void;
     },
   ): void {
-    const contextual: ConstructorParam["attributes"] = [];
+    const where = p.fn === "constructor" ? "" : ` of a ${p.fn}${p.scope ? ` in ${p.scope}` : ""}`;
+    const contextual: AttributedParam["attributes"] = [];
     let undeterminedBefore = 0;
     for (const u of p.attributes) {
       if (u.fqcn !== null && PHP_ATTRIBUTES.has(u.fqcn.toLowerCase())) continue;
-      if (u.fqcn === null) {
-        out.undetermined(u, `#[${u.written}] on ${p.name}: not a class name`);
-        if (contextual.length === 0) undeterminedBefore++;
-        continue;
-      }
-      if (u.fqcn.toLowerCase().startsWith(CONTAINER_ATTRIBUTES_NS.toLowerCase())) {
+      let why: string;
+      if (u.fqcn === null) why = "not a class name";
+      else if (u.fqcn.toLowerCase().startsWith(CONTAINER_ATTRIBUTES_NS.toLowerCase())) {
         contextual.push(u);
         continue;
+      } else {
+        const r = reaches(u.fqcn, isContextual, true);
+        if (r.state === "yes") {
+          contextual.push(u);
+          continue;
+        }
+        if (r.state === "no") continue;
+        why = r.missing.toLowerCase() === u.fqcn.toLowerCase() ? `${u.fqcn} is not a scanned class` : `${u.fqcn} extends or implements ${r.missing}, which is not scanned`;
       }
-      const r = reaches(u.fqcn, isContextual, true);
-      if (r.state === "yes") contextual.push(u);
-      else if (r.state === "unknown") {
-        out.undetermined(u, `#[${u.written}] on ${p.name}: ${r.missing.toLowerCase() === u.fqcn.toLowerCase() ? `${u.fqcn} is not a scanned class` : `${u.fqcn} extends or implements ${r.missing}, which is not scanned`}`);
-        if (contextual.length === 0) undeterminedBefore++;
-      }
+      if (p.fn === "constructor") out.undetermined(u, `#[${u.written}] on ${p.name}: ${why}`);
+      else out.methodParam(u, `#[${u.written}] on ${p.name}${where}, which could not be classified as contextual or not: ${why}`);
+      if (contextual.length === 0) undeterminedBefore++;
+    }
+    if (p.fn !== "constructor") {
+      for (const u of contextual) out.methodParam(u, `#[${u.written}] on ${p.name}${where}`);
+      return;
     }
     const first = contextual[0];
     if (!first) return;
@@ -336,10 +349,8 @@ class LaravelAdapter implements StackAdapter {
       out.unowned(first, `#[${first.written}] on ${p.name}, in the constructor of ${p.ownerKind === null ? "no type" : p.ownerKind === "anonymous class" ? "an anonymous class" : `${p.ownerKind} ${p.owner}`}`);
       return;
     }
-    if (p.typeClass === null) {
-      out.withoutClassType(first, `#[${first.written}] on ${p.typeText ? `${p.typeText} ` : ""}${p.name} in ${p.owner}`);
-      return;
-    }
+    const needs = p.typeClass ?? p.name;
+    const needsKind: ContextualBinding["needsKind"] = p.typeClass ? "class" : "variable";
     const notes: string[] = [];
     if (contextual.length > 1) notes.push(`the container uses only this first contextual attribute; also written: ${contextual.slice(1).map((u) => `#[${u.written}]`).join(", ")}`);
     if (undeterminedBefore > 0) notes.push(`${undeterminedBefore} attribute(s) before it on this parameter could not be classified; if one is contextual, the container uses that one instead`);
@@ -350,7 +361,7 @@ class LaravelAdapter implements StackAdapter {
       const given = arg("class");
       if (given && given.class === null) notes.push(`the class given is not written as X::class: ${given.text}`);
       out.edge({
-        context: p.owner, contextKind: "class", needs: p.typeClass, needsKind: "class",
+        context: p.owner, contextKind: "class", needs, needsKind,
         gives: given?.class ?? given?.string ?? null,
         givesKind: given?.class ? "class" : "unknown",
         method: "attribute-give", form: "attribute",
@@ -363,7 +374,7 @@ class LaravelAdapter implements StackAdapter {
     const tagName = tagArg?.string ?? undefined;
     if (isTag && tagName === undefined) notes.push(`the tag name is not a string literal: ${tagArg?.text ?? "(none)"}`);
     out.edge({
-      context: p.owner, contextKind: "class", needs: p.typeClass, needsKind: "class",
+      context: p.owner, contextKind: "class", needs, needsKind,
       gives: first.written, givesKind: "attribute",
       method: "attribute-contextual", form: "attribute",
       ...(tagName !== undefined ? { tag: tagName } : {}),
@@ -494,12 +505,51 @@ class LaravelAdapter implements StackAdapter {
       injectedInto,
       extensions,
       tags,
-      caveats: this.caveatsFor(built, implementedBy.length === 0),
+      caveats: this.caveatsFor(built, implementedBy.length === 0, fqcn),
     };
   }
 
+  /**
+   * The sites read but not turned into edges, one caveat per category. A resolve names the sites in the
+   * class being resolved and gives the project-wide count; the table (symbol null) gets the counts only.
+   */
+  private unreadCaveats(built: Built, symbol: string | null): string[] {
+    const out: string[] = [];
+    const list = (items: Unread[]) => items.map((u) => `${u.what} (${u.site})`).join("; ");
+    const categories: Array<[Unread[], string, string]> = [
+      [built.undeterminedProperties, "undeterminedProviderProperties",
+        "$bindings/$singletons propert(ies) were not read as bindings because whether their class is a service provider can't be told from the scanned code"],
+      [built.undeterminedAttributes, "undeterminedParameterAttributes",
+        `constructor-parameter attribute(s) could not be classified as contextual or not (not in ${CONTAINER_ATTRIBUTES_NS.slice(0, -1)} and not a scanned class implementing ${CONTEXTUAL_ATTRIBUTE}), so any contextual binding they make is missing`],
+      [built.methodParamAttributes, "methodParameterAttributes",
+        "contextual attribute(s), or ones that could not be classified, are on a method, function, or closure parameter; the container resolves them only when it calls that function, so no edge records them"],
+      [built.unownedAttributes, "unownedConstructorAttributes",
+        "contextual attribute(s) are on a constructor that does not belong to a named class, so no edge records them"],
+    ];
+    for (const [items, counter, said] of categories) {
+      if (items.length === 0) continue;
+      let text = `${items.length} ${said} in this project (counted as ${counter} in stackmap_indexes)`;
+      if (symbol !== null) {
+        const here = items.filter((u) => u.scope !== null && u.scope.toLowerCase() === symbol.toLowerCase());
+        text += here.length ? `; in ${symbol}: ${list(here)}` : `; none of them is in ${symbol}`;
+      }
+      out.push(`${text}.`);
+    }
+    if (built.computedTagCalls.length > 0) {
+      out.push(symbol === null
+        ? `${built.computedTagCalls.length} tag() call(s) name a class or a tag with a computed expression, so tagMembers may be incomplete (counted as computedTagCalls in stackmap_indexes).`
+        : `${built.computedTagCalls.length} tag() call(s) name a class or a tag with a computed expression, so tag membership may be incomplete: ${list(built.computedTagCalls)}.`);
+    }
+    return out;
+  }
+
+  /** Caveats that apply to the whole resolution table: project-wide counts of what was read but not turned into edges. */
+  tableCaveats(): string[] {
+    return this.unreadCaveats(this.build(), null);
+  }
+
   /** Caveats that keep an empty result from being read as a negative answer. */
-  private caveatsFor(built: Built, abstractSideEmpty: boolean): string[] {
+  private caveatsFor(built: Built, abstractSideEmpty: boolean, symbol: string): string[] {
     const out: string[] = [];
     if (built.computedSites.length > 0) {
       const sample = built.computedSites.slice(0, 3);
@@ -516,22 +566,7 @@ class LaravelAdapter implements StackAdapter {
           `(e.g. ${[...new Set(built.skipped.map((s) => s.receiver))].slice(0, 3).join(", ")}).`,
       );
     }
-    const list = (items: Unread[]) => items.map((u) => `${u.what} (${u.site})`).join("; ");
-    if (built.undeterminedProperties.length > 0) {
-      out.push(`${built.undeterminedProperties.length} $bindings/$singletons propert(ies) were not read as bindings because whether their class is a service provider can't be told from the scanned code: ${list(built.undeterminedProperties)}.`);
-    }
-    if (built.undeterminedAttributes.length > 0) {
-      out.push(`${built.undeterminedAttributes.length} constructor-parameter attribute(s) could not be classified as contextual or not (not in ${CONTAINER_ATTRIBUTES_NS.slice(0, -1)} and not a scanned class implementing ${CONTEXTUAL_ATTRIBUTE}), so any contextual binding they make is missing: ${list(built.undeterminedAttributes)}.`);
-    }
-    if (built.contextualWithoutClassType.length > 0) {
-      out.push(`${built.contextualWithoutClassType.length} contextual attribute(s) sit on a constructor parameter whose declared type is not a single class (a scalar, iterable, union, or no type), so no edge records them: ${list(built.contextualWithoutClassType)}.`);
-    }
-    if (built.unownedAttributes.length > 0) {
-      out.push(`${built.unownedAttributes.length} contextual attribute(s) are on a constructor that does not belong to a named class, so no edge records them: ${list(built.unownedAttributes)}.`);
-    }
-    if (built.computedTagCalls.length > 0) {
-      out.push(`${built.computedTagCalls.length} tag() call(s) name a class or a tag with a computed expression, so tag membership may be incomplete: ${list(built.computedTagCalls)}.`);
-    }
+    out.push(...this.unreadCaveats(built, symbol));
     for (const s of this.ordered) {
       const label = s.root.kind === "root" ? `root ${s.root.path}` : `alias ${s.root.configured} (${s.root.path})`;
       if (s.error) {
@@ -667,7 +702,7 @@ class LaravelAdapter implements StackAdapter {
       skippedNonContainerCalls: b.skipped.length,
       undeterminedProviderProperties: b.undeterminedProperties.length,
       undeterminedParameterAttributes: b.undeterminedAttributes.length,
-      contextualAttributesWithoutClassType: b.contextualWithoutClassType.length,
+      methodParameterAttributes: b.methodParamAttributes.length,
       unownedConstructorAttributes: b.unownedAttributes.length,
     };
   }
