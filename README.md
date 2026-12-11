@@ -83,7 +83,8 @@ Every entry point is an extensionless POSIX sh launcher with a Windows `.cmd` tw
 - **Windows status.**
   - The MCP server resolves `scripts/launch` to `launch.cmd` in Claude Code's Windows build.
   - Whether exec-form hooks resolve to their `.cmd` twin there has not been verified yet. If they don't,
-    the hooks fail to start, and a hook that fails to start does not block.
+    the hooks fail to start: a guard that fails to start blocks every call it covers (through
+    `onFailure`, Claude Code 2.1.295+), and an informational hook that fails to start does not block.
   - The Bash guards match the `Bash` tool only. On a Windows machine without Git Bash, Claude Code runs
     shell commands through its PowerShell tool, which those guards are not written for.
   - CI runs every suite on Linux, macOS, and Windows (`.github/workflows/test.yml`).
@@ -479,8 +480,10 @@ and hook bypasses.
 - `scripts/guard <script.mjs>` (or `guard.cmd` on Windows) wraps every guardrail and accepts only
   `[a-z0-9-]+.mjs` names.
 - The guards read config through `scripts/hook-config.mjs`, not `dist/`.
-- A `PreToolUse` hook that times out lets the call through, so every hook entry sets a short
-  explicit `timeout`.
+- Every guard entry in `hooks.json` sets `"onFailure": "block"`, so on Claude Code 2.1.295 or later a
+  guard that fails to start, times out, exits with a code other than 0 or 2, or prints unparseable
+  output blocks the call; without it, such a failure lets the call through. Every hook entry also
+  sets a short explicit `timeout`.
 
 ### Configuration
 

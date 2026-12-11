@@ -29,19 +29,33 @@ const SCRIPT = /^[a-z0-9-]+\.mjs$/;
 /** Every launcher: an extensionless POSIX sh file plus a .cmd twin for Windows. */
 const LAUNCHERS = ["scripts/launch", "scripts/guard", "scripts/hook-open", "bin/sm"];
 
-/** Every `{ event, matcher, wrapper, script, timeout }` in hooks.json. */
-function hookEntries() {
+/** Every `{ event, matcher, wrapper, script, timeout, onFailure }` in hooks.json (or in `config`, its parsed form). */
+function hookEntries(config = JSON.parse(read("hooks/hooks.json"))) {
   const out = [];
-  for (const [event, groups] of Object.entries(JSON.parse(read("hooks/hooks.json")).hooks)) {
+  for (const [event, groups] of Object.entries(config.hooks)) {
     for (const group of groups) {
       for (const hook of group.hooks) {
         const m = COMMAND.exec(hook.command ?? "");
         const script = m && Array.isArray(hook.args) && hook.args.length === 1 && SCRIPT.test(hook.args[0]) ? hook.args[0] : undefined;
-        out.push({ event, matcher: group.matcher, type: hook.type, command: JSON.stringify([hook.command, hook.args]), wrapper: m?.[1], script, timeout: hook.timeout });
+        out.push({
+          event, matcher: group.matcher, type: hook.type, command: JSON.stringify([hook.command, hook.args]), wrapper: m?.[1], script, timeout: hook.timeout,
+          hasOnFailure: Object.hasOwn(hook, "onFailure"), onFailure: hook.onFailure,
+        });
       }
     }
   }
   return out;
+}
+
+/**
+ * What is wrong with an entry's `onFailure`, or null. A guard entry needs `"block"`: without it, a
+ * guard that fails to start, times out, exits other than 0/2, or prints unparseable output lets the
+ * call through. A hook-open entry fails open by design, so it must not set the key at all.
+ */
+function onFailureProblem(e) {
+  if (e.wrapper === "guard") return e.onFailure === "block" ? null : `onFailure is ${e.hasOnFailure ? JSON.stringify(e.onFailure) : "absent"}, expected "block"`;
+  if (e.wrapper === "hook-open") return e.hasOnFailure ? `onFailure is set (${JSON.stringify(e.onFailure)}), but hook-open fails open` : null;
+  return null;
 }
 
 function frontmatter(markdown) {
@@ -66,6 +80,7 @@ for (const e of entries) {
   const expected = GUARDS.includes(e.script) ? "guard" : "hook-open";
   check(`${where}: runs through ${expected}`, e.wrapper === expected, e.wrapper);
   check(`${where}: sets a timeout of 1–60 seconds`, Number.isFinite(e.timeout) && e.timeout >= 1 && e.timeout <= 60, String(e.timeout));
+  check(`${where}: ${e.wrapper === "guard" ? 'sets onFailure "block"' : "sets no onFailure"}`, onFailureProblem(e) === null, onFailureProblem(e));
   if (e.matcher !== undefined) {
     let ok = true;
     try {
@@ -77,6 +92,24 @@ for (const e of entries) {
   }
 }
 check("guards run only before a tool call", entries.filter((e) => GUARDS.includes(e.script)).every((e) => e.event === "PreToolUse"));
+// The onFailure check must catch the lookalikes, built from this hooks.json: every key removed (the
+// file before guards set it), a guard set to "continue", and a hook-open entry set to "block".
+{
+  const variant = (edit) => {
+    const config = JSON.parse(read("hooks/hooks.json"));
+    for (const groups of Object.values(config.hooks)) for (const group of groups) for (const hook of group.hooks) edit(hook);
+    return hookEntries(config).filter((e) => e.script);
+  };
+  const isGuard = (hook) => hook.command.endsWith("/scripts/guard");
+  const flagged = (list, wrapper) => list.filter((e) => e.wrapper === wrapper).map((e) => onFailureProblem(e) !== null);
+  const without = variant((hook) => delete hook.onFailure);
+  check("the onFailure check flags every guard entry when no entry sets onFailure",
+    flagged(without, "guard").length > 0 && flagged(without, "guard").every(Boolean), JSON.stringify(flagged(without, "guard")));
+  const cont = variant((hook) => { if (isGuard(hook)) hook.onFailure = "continue"; });
+  check('the onFailure check flags a guard entry set to "continue"', flagged(cont, "guard").length > 0 && flagged(cont, "guard").every(Boolean));
+  const open = variant((hook) => { if (!isGuard(hook)) hook.onFailure = "block"; });
+  check("the onFailure check flags a hook-open entry that sets onFailure", flagged(open, "hook-open").length > 0 && flagged(open, "hook-open").every(Boolean));
+}
 
 const wired = new Set(entries.map((e) => e.script));
 const IMPORTS_READ_PAYLOAD = /^import \{[^}]*\breadPayload\b[^}]*\} from "\.\/hook-lib\.mjs";$/m;

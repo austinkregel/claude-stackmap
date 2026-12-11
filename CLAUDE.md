@@ -102,7 +102,9 @@ Windows. The pairs are `scripts/launch`, `scripts/guard`, `scripts/hook-open`, a
     lookup.
   - UNVERIFIED: exec-form hooks are spawned with plain `child_process.spawn` in Bun, and whether that
     resolves `.cmd` has not been checked on Windows yet.
-  - A hook that fails to spawn is non-blocking.
+  - A hook-open entry that fails to spawn is non-blocking. A guard entry that fails to spawn blocks,
+    through its `onFailure: "block"` (stated in Claude Code's hooks docs, 2.1.295+; not observed on
+    Windows, where whether exec form resolves `.cmd` stays UNVERIFIED as above).
 
 ### Two-tier hook failure semantics — do not mix them
 
@@ -110,10 +112,12 @@ Both wrappers accept only `[a-z0-9-]+.mjs` script names.
 
 - `scripts/guard <script>` (and `guard.cmd`) → **fails closed** (exit 2). Wraps `guard.mjs`,
   `no-truncate.mjs`, `no-suppress.mjs`, `plan-identity.mjs`. Any failure to evaluate a call blocks
-  it; the suites assert those paths.
+  it; the suites assert those paths. Every guard entry in `hooks.json` also sets
+  `"onFailure": "block"`, so on Claude Code 2.1.295+ a guard that fails to start, times out, exits
+  other than 0 or 2, or prints unparseable output blocks the call instead of letting it through.
 - `scripts/hook-open <script>` (and `hook-open.cmd`) → **fails open, visibly** (exit 1 with a
   `systemMessage`). Wraps `freshness.mjs`, `house-rules.mjs`, `fetch-sanity.mjs`,
-  `audit-check.mjs`.
+  `audit-check.mjs`. Its entries must not set `onFailure`. plugin-test checks both.
 
 `scripts/hook-lib.mjs` owns the wire protocol. Its helpers set `process.exitCode` and return; never
 call `process.exit()` after writing a decision. Stop blocks use top-level `{ "decision": "block", "reason" }`.
