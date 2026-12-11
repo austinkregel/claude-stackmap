@@ -54,6 +54,17 @@ export const NOTE_SCHEMAS: readonly NoteSchema[] = [
       params: z.array(z.strictObject({ name: z.string().min(1), value: z.union([z.string(), z.number(), z.boolean(), z.null()]) })),
     }),
   },
+  {
+    name: "problem_report",
+    version: 1,
+    description:
+      "A problem with the task or its environment, reported instead of guessed around: kind (missing-file, bad-credential, tool-failed-silently, environment, or other) and blocking (true when the work stopped because of it, false when it carried on around it). " +
+      "The note's title and body say what happened and the evidence.",
+    zod: z.strictObject({
+      kind: z.enum(["missing-file", "bad-credential", "tool-failed-silently", "environment", "other"]),
+      blocking: z.boolean(),
+    }),
+  },
 ];
 
 export function noteSchema(name: string): NoteSchema {

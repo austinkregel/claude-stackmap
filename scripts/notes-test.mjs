@@ -51,6 +51,7 @@ const SCHEMA_FINGERPRINTS = {
   "struct_field_list@2": "a932398ad76ef2954bff21dd652d35fde86d613088687376db647a10bafb5679",
   "offset_table@1": "d1d508385f30c3ba750f5ee02361195347fcaadb7a61674ebf19696e75678bb9",
   "algorithm_params@1": "91647733b81f5852293ac84c14d039500a29c4a0db78ed4dde5026953573f0e5",
+  "problem_report@1": "b1f4b685eb40e07608b836258e61c40c0986c06d85f2137d1c58f820b0858b74",
 };
 
 const LAYOUT = {
@@ -118,7 +119,7 @@ async function typedNotes() {
   check("schema without data is an error", t.ok, t.detail);
   t = throws(() => noteWrite(store, { title: "half", body: "x", data: OFFSETS }, noProject), /'schema' and 'data' go together/);
   check("data without schema is an error", t.ok, t.detail);
-  t = throws(() => noteWrite(store, { title: "unknown", body: "x", schema: "vtable", data: {} }, noProject), /note schema "vtable" is unknown\. Known: struct_field_list, offset_table, algorithm_params/);
+  t = throws(() => noteWrite(store, { title: "unknown", body: "x", schema: "vtable", data: {} }, noProject), /note schema "vtable" is unknown\. Known: struct_field_list, offset_table, algorithm_params, problem_report\./);
   check("an unknown schema is an error naming the known ones", t.ok, t.detail);
   t = throws(() => noteWrite(store, { title: "bad offsets", body: "x", schema: "offset_table", data: { ...OFFSETS, entries: [{ name: "money", offset: "416" }] } }, noProject), /does not validate against offset_table@1:\n {2}- entries\.0\.offset: must be a hex string like 0x1A0\nSchema:\n\{/);
   check("invalid data is an error listing each issue and the schema", t.ok, t.detail);
@@ -132,7 +133,7 @@ async function typedNotes() {
 
   console.log("\n-- note_schemas --");
   const listed = noteSchemas().schemas;
-  check("note_schemas lists all three with their JSON Schema", listed.map((s) => `${s.name}@${s.version}`).join() === "struct_field_list@2,offset_table@1,algorithm_params@1" && listed.every((s) => s.jsonSchema?.type === "object" && s.description), JSON.stringify(listed.map((s) => s.name)));
+  check("note_schemas lists all four with their JSON Schema", listed.map((s) => `${s.name}@${s.version}`).join() === "struct_field_list@2,offset_table@1,algorithm_params@1,problem_report@1" && listed.every((s) => s.jsonSchema?.type === "object" && s.description), JSON.stringify(listed.map((s) => s.name)));
   for (const s of NOTE_SCHEMAS) {
     const key = `${s.name}@${s.version}`;
     const actual = sha(JSON.stringify(schemaJson(s)));
@@ -270,6 +271,25 @@ async function typedNotes() {
     noteQuery(store, { schema: "struct_field_list", filter: { operator: "and", conditions: [{ parameter: "fields[].anonymous", comparator: "EQUAL", value: true }] } }, noProject).records.map((r) => r.id).join() === "slot");
   t = throws(() => noteWrite(store, { title: "empty name", body: "x", schema: "struct_field_list", data: { ...ANON, fields: [{ name: "", offset: 0, size: 4, type: "u32" }] } }, noProject), /does not validate against struct_field_list@2/);
   check("an empty field name is still refused", t.ok, t.detail);
+
+  console.log("\n-- problem_report@1 --");
+  const P = "problem_report";
+  const pw = noteWrite(store, { id: "no-fixture", title: "Fixture file missing", body: "tests/fixtures/save.bin is not in the repo; the parser tests can't run.", schema: P, data: { kind: "missing-file", blocking: true } }, noProject);
+  check("a problem report is stored under problem_report@1", pw.schema === P && pw.schemaVersion === 1 && JSON.stringify(store.get("no-fixture").record.data) === JSON.stringify({ kind: "missing-file", blocking: true }), JSON.stringify(pw));
+  check("…and note_get reports it valid", noteGet(store, { id: "no-fixture" }, noProject).validation?.valid === true);
+  noteWrite(store, { id: "lint-silent", title: "Linter exits 0 on a parse error", body: "The linter printed nothing and exited 0 on a file with a syntax error; checked the file by hand instead.", schema: P, data: { kind: "tool-failed-silently", blocking: false } }, noProject);
+  t = throws(() => noteWrite(store, { title: "bad kind", body: "x", schema: P, data: { kind: "flaky-network", blocking: true } }, noProject), /does not validate against problem_report@1:\n {2}- kind: /);
+  check("a kind outside the five is refused", t.ok, t.detail);
+  t = throws(() => noteWrite(store, { title: "no blocking", body: "x", schema: P, data: { kind: "other" } }, noProject), /does not validate against problem_report@1:\n {2}- blocking: /);
+  check("a report without blocking is refused", t.ok, t.detail);
+  t = throws(() => noteWrite(store, { title: "string blocking", body: "x", schema: P, data: { kind: "other", blocking: "yes" } }, noProject), /does not validate against problem_report@1:\n {2}- blocking: /);
+  check("blocking must be a boolean", t.ok, t.detail);
+  t = throws(() => noteWrite(store, { title: "extra field", body: "x", schema: P, data: { kind: "environment", blocking: false, detail: "disk full" } }, noProject), /does not validate against problem_report@1/);
+  check("a field the schema doesn't declare is refused", t.ok, t.detail);
+  check("…and nothing is written for a refused report", ["bad-kind", "no-blocking", "string-blocking", "extra-field"].every((id) => !existsSync(join(typedDir, `${id}.md`)) && !existsSync(join(typedDir, `${id}.json`))));
+  check("note_query filters problem reports on blocking", q(P, all(cond("blocking", "EQUAL", true))) === "no-fixture" && q(P, all(cond("blocking", "EQUAL", false))) === "lint-silent");
+  check("note_query filters problem reports on kind", q(P, all(cond("kind", "EQUAL", "tool-failed-silently"))) === "lint-silent" && q(P, all(cond("kind", "IN", ["missing-file", "bad-credential"]))) === "no-fixture");
+  check("an omitted filter returns every problem report", q(P, undefined) === "lint-silent,no-fixture");
 
   console.log("\n-- data tokenizer --");
   const tok = (text, expected) => {
