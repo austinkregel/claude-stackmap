@@ -143,6 +143,8 @@ function migration() {
   check("note_get reports it on the note itself", noteGet(store, { id: "latin" }, noProject).notMigrated.length === 1 && noteGet(store, { id: "two" }, noProject).notMigrated.length === 0);
   let t = throws(() => noteWrite(store, { id: "latin", title: "Latin", body: "x" }, noProject), /note "latin" can't be updated: .*could not be migrated \(the file is not valid UTF-8/);
   check("a note that couldn't be migrated isn't overwritten by an update", t.ok && readFileSync(at("latin.md")).equals(latin), t.detail);
+  t = throws(() => noteWrite(store, { id: "replacement", title: "Replacement", body: "x", supersedes: ["latin"] }, noProject), /note "latin" can't be updated/);
+  check("…or superseded by a new note, which is then not written either", t.ok && !existsSync(at("replacement.md")), t.detail);
   t = throws(() => noteSupersede(store, { old_id: "latin", new_id: "two" }), /note "latin" can't be updated/);
   check("…or by a supersession", t.ok && readFileSync(at("latin.md")).equals(latin), t.detail);
   store.close();
