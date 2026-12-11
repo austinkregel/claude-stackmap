@@ -275,7 +275,7 @@ try {
   console.log("\n-- the adapter over a project's roots --");
   {
     const { ghidraFactory } = await import(pathToFileURL(join(root, "dist/adapters/ghidra/adapter.js")).href);
-    const { detectAdapter } = await import(pathToFileURL(join(root, "dist/adapters/registry.js")).href);
+    const { detectAdapter, getAdapter, clearAdapterCache } = await import(pathToFileURL(join(root, "dist/adapters/registry.js")).href);
 
     /** A Ghidra project directory: a .gpr, its .rep (for staleness), and an export dir beside it. */
     const ghidraRoot = (name, programs) => {
@@ -419,6 +419,28 @@ try {
     const staleAnswer = await stale.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 0 });
     check("an answer from a stale export carries the reason in its caveats",
       staleAnswer.matches.length === 1 && staleAnswer.caveats.some((c) => /was saved in Ghidra since this export was written/.test(c)), JSON.stringify(staleAnswer.caveats));
+
+    // An adapter holds its indexes open until closed. Windows refuses to delete or replace an open
+    // file, so a handle nobody closes breaks the sandbox cleanup below and a reindex after an export
+    // changes. A closed adapter refuses lookups rather than quietly reopening its indexes.
+    const lookup = { name: "FUN_00401000", limit: 5, context: 0 };
+    for (const a of [adapter, noExport, stale]) a.close();
+    let closed = await rejects(() => adapter.functions.getFunction(lookup), /index "bin" was closed/);
+    check("a closed adapter refuses lookups instead of reopening its indexes", closed.ok, closed.detail);
+
+    const conf = { globalExclude: [] };
+    const single = { ...cfg, name: "bin-registry", aliases: [] };
+    const first = getAdapter(conf, single);
+    await first.functions.getFunction(lookup);
+    clearAdapterCache();
+    closed = await rejects(() => first.functions.getFunction(lookup), /index "bin-registry" was closed/);
+    check("clearAdapterCache closes the adapters it drops", closed.ok, closed.detail);
+    const second = getAdapter(conf, single);
+    await second.functions.getFunction(lookup);
+    const third = getAdapter(conf, { ...single, options: { changed: true } });
+    closed = await rejects(() => second.functions.getFunction(lookup), /index "bin-registry" was closed/);
+    check("a config change closes the adapter it replaces", third !== second && closed.ok, closed.detail);
+    clearAdapterCache();
   }
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
