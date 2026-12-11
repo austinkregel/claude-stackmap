@@ -356,8 +356,10 @@ export class NoteStore {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   }
 
-  private pathFor(id: string) { return join(this.dir, `${checkId(id)}.md`); }
-  private dataPathFor(id: string) { return join(this.dir, `${checkId(id)}.json`); }
+  /** Where note `id` is stored, built with the platform's separator. */
+  pathFor(id: string) { return join(this.dir, `${checkId(id)}.md`); }
+  /** Where a typed note's data file is stored, beside the note. */
+  dataPathFor(id: string) { return join(this.dir, `${checkId(id)}.json`); }
 
   /** Read one note (and its data file, when typed) from disk. Throws, naming the file, when it can't be read as a note. */
   private load(name: string): Note {
