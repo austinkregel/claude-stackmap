@@ -204,7 +204,11 @@ console.log("\n-- ghidra export format --");
   const tsVersion = /^export const FORMAT_VERSION = (\d+);$/m.exec(read("src/adapters/ghidra/format.ts"))?.[1];
   check("the export script and the reader agree on FORMAT_VERSION", Boolean(javaVersion) && javaVersion === tsVersion, `script ${javaVersion}, reader ${tsVersion}`);
   // stackmap never changes a Ghidra project: the script is run read-only and only writes its own file.
-  const mutators = ["setName(", "setNoReturn(", "setComment(", "createFunction(", "createData(", "clearListing(", "addEntryPoint(", "setDataType("];
+  const mutators = [
+    "setName(", "setNoReturn(", "setComment(", "createFunction(", "createData(", "clearListing(", "addEntryPoint(", "setDataType(",
+    "clearComments(", "createLabel(", "setPrimary(", "setSource(", "addMemoryReference(", "removeAllReferencesFrom(", "setDescription(",
+    "startTransaction(", "openTransaction(", "withTransaction(",
+  ];
   const used = mutators.filter((m) => java.includes(m));
   check("the export script calls nothing that would modify the program", used.length === 0, used.join(", "));
   check("the export script is the only Java stackmap ships", readdirSync(join(root, "ghidra_scripts")).join() === "StackmapExport.java", readdirSync(join(root, "ghidra_scripts")).join());
