@@ -17,7 +17,7 @@ A Claude Code plugin in five parts.
 | Stack | Detection | Resolution table | State |
 |---|---|---|---|
 | Laravel / PHP | `composer.json` `require` or `require-dev` lists `laravel/framework` or any `illuminate/*` package | container `bind`/`singleton`/`scoped`/`instance`, contextual `when`/`needs`/`give`, PHP `extends`/`implements` | **implemented** |
-| Ghidra (compiled programs) | a `.gpr` file in the root | — (functions, type layouts and references instead) | **implemented** |
+| Ghidra (compiled programs) | a `.gpr` file in the root | — (functions, types, data, comments and references instead) | **implemented** |
 | Phoenix / Elixir | `mix.exs` | behaviours + app config + supervision trees | detected, not implemented |
 | Node / TS | `package.json` | — | detected, not implemented |
 
@@ -273,19 +273,48 @@ Edge flags:
   `tag()` call that puts something in it.
 
 ### `stackmap_get_function`
-`{ name | address, scope?, limit?, disassembly? }` → per project, the matching compiled functions from
-its Ghidra exports: `signature`, `pseudocode`, `callers`, `callees`, `data_refs`,
-`computed_calls_unresolved`, and `disassembly` when asked for. Each match names its `program` and
-`root`. `name` matches exactly first, then any name containing it; `address` accepts an entry or any
-address inside a body. A function whose pseudocode is missing carries `decompile` and
+`{ name | address, scope?, limit?, disassembly?, related_comments? }` → per project, the matching
+compiled functions from its Ghidra exports: `signature`, `plate_comment`, `pseudocode`, `callers`,
+`callees`, `data_refs`, `computed_calls_unresolved`, and `disassembly` when asked for. Each match names
+its `program` and `root`. `name` matches exactly first, then any name containing it; `address` accepts
+an entry or any address inside a body. A function whose pseudocode is missing carries `decompile` and
 `decompile_error`.
+
+Comments are the analyst's own, from the Ghidra project:
+- `plate_comment` and `repeatable_comment` are the ones at the entry.
+- Each instruction in `disassembly` carries the other comments at its address in `comments`, marked
+  `pre`, `eol`, `post`, `plate` or `repeatable`. `comments_outside_disassembly` counts the comments at
+  instructions that weren't returned; raise `disassembly` to see them. `other_comments` lists comments
+  in the body at addresses that are no instruction, such as a jump table.
+- A repeatable comment is shown only at its own address, never at each place that refers to it. Pass
+  `related_comments: true` to also get every comment at the data and functions this one references,
+  each with its `address` and `kind`.
 
 ### `stackmap_get_type`
 `{ name | path, scope?, limit?, depth? }` → a type's layout: `size`, `align`, `packing`, and `fields`
 with `offset`, `size`, `type`, and `bit_offset`/`bit_size` for bitfields. A by-value member carries its
 own `layout` up to `depth`. An anonymous union or struct has `name: null`, `anonymous: true`, and its
-members in `layout` at offsets relative to the containing type. A program with no PDB or DWARF says so
-instead of answering with nothing.
+members in `layout` at offsets relative to the containing type. An enum returns `values` (`name`,
+`value` as a decimal string so 64-bit values stay exact, `comment`), and a typedef returns
+`base_type` with the layout of the type it names. A program with no PDB or DWARF says so instead of
+answering with nothing.
+
+### `stackmap_get_data`
+`{ name | address, scope?, limit?, max_bytes?, related_comments? }` → a data label or global: its
+`type`, `size`, `source`, `value`, `comments`, and `references`. `name` matches exactly first, then any
+name containing it; `address` accepts a label's address or any address inside a typed item.
+
+- `value` is Ghidra's own rendering: numbers, strings, and pointers as the label they point at; a
+  struct or array is rendered component by component. It is cut at `max_bytes` bytes (default 256), and
+  `value_cut` gives `shown_bytes` and `full_bytes` whenever it is.
+- `references.to` and `references.from` are every reference in the export to or from the item,
+  including from other data. `via` says whether each is Ghidra's `reference` or a `pointer word` from
+  stackmap's string-pointer scan, and `function` and `data` name what is at the other end.
+- A label on bytes Ghidra hasn't typed has `type: null` and no size or value. A label inside a typed
+  item names that item in `inside`.
+- `related_comments: true` adds the comments at what the item references and what references it.
+- A name that matches nothing says how many labels the data section leaves out: labels on instructions
+  (use `stackmap_get_function`), external symbols, and defined data with no label.
 
 ### `stackmap_xref`
 `{ constant | string, scope?, limit?, context? }` → where a value is used, with surrounding
@@ -326,8 +355,11 @@ analyzeHeadless <project dir> <project name> -process <program> -readOnly -noana
   where stackmap looks. One file per program; a project may hold several.
 - **What it holds.** Functions (signature, pseudocode or the reason there is none, callers, callees, data
   references, unresolved computed calls), every instruction with its operands and references, strings —
-  including runs Ghidra never defined — data words that point at strings, type layouts, and memory
-  blocks.
+  including runs Ghidra never defined — data words that point at strings, data labels and globals with
+  their values and references, every comment (plate, pre, EOL, post, repeatable), type layouts, enums
+  and typedefs, and memory blocks.
+- **After an upgrade, export again.** An export written by an older version of the script is refused,
+  naming both format versions, rather than read halfway.
 - **The index.** On first use stackmap builds `<export>.sqlite` beside the export by streaming it, and
   rebuilds it whenever the export changes. A 201 MB export indexes in about 7 seconds.
 - **Staleness.** Each export records its program's database file. Saving that program in Ghidra makes
@@ -689,6 +721,9 @@ start is stated in the freshness context.
   `noreturn` flags), and a program saved since is answered with a stale caveat rather than re-read.
 - **Pointer words are scanned in initialized, non-executable blocks only.** A pointer built at runtime,
   or held in code, is not among them, and the caveats say so on every string search.
+- **Data labels on code, external symbols, and unlabeled data aren't data answers.** `stackmap_get_data`
+  covers every label that isn't on an instruction, including ones Ghidra generates (`DAT_…`, `s_…`), and
+  a lookup that finds nothing says how many labels it leaves out.
 - **No byte-pattern search for compiled programs.** An export carries instructions, strings, pointers
   and types, not raw memory.
 - **A zero-length member is reported as such.** Ghidra can report a struct ending in a flexible array as
