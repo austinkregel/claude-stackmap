@@ -35,6 +35,7 @@ import ghidra.program.model.data.SourceArchive;
 import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
+import ghidra.program.model.lang.Mask;
 import ghidra.program.model.listing.CodeUnitFormat;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
@@ -45,6 +46,7 @@ import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.reloc.Relocation;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
@@ -62,15 +64,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 public class StackmapExport extends GhidraScript {
-    static final int FORMAT_VERSION = 3;
+    static final int FORMAT_VERSION = 4;
 
     private JsonWriter w;
     /** What each section counted, written last as the "counts" object. */
@@ -605,9 +611,54 @@ public class StackmapExport extends GhidraScript {
         return written;
     }
 
-    /** Every instruction: [address, containing function entry or null, text, [scalars], [[to, ref type]...]]. */
+    /** Every byte a relocation writes into. One with no recorded length still marks its first byte. */
+    private AddressSet relocatedBytes() throws Exception {
+        AddressSet out = new AddressSet();
+        Iterator<Relocation> it = currentProgram.getRelocationTable().getRelocations();
+        while (it.hasNext()) {
+            monitor.checkCancelled();
+            Relocation r = it.next();
+            out.addRange(r.getAddress(), r.getAddress().addNoWrap(Math.max(1, r.getLength()) - 1));
+        }
+        return out;
+    }
+
+    /**
+     * Which operands of an instruction hold bits that a relocation writes. When a relocation is in the
+     * instruction but no operand's bits can be matched to it, every operand counts as relocated.
+     */
+    private boolean[] relocatedOperands(Instruction ins, AddressSet relocated) throws Exception {
+        boolean[] out = new boolean[ins.getNumOperands()];
+        if (!relocated.intersects(ins.getMinAddress(), ins.getMaxAddress())) return out;
+        boolean matched = false;
+        for (int op = 0; op < out.length; op++) {
+            Mask mask = ins.getPrototype().getOperandValueMask(op);
+            if (mask == null) continue;
+            byte[] bits = mask.getBytes();
+            for (int i = 0; i < bits.length && i < ins.getLength(); i++) {
+                if (bits[i] != 0 && relocated.contains(ins.getMinAddress().addNoWrap(i))) out[op] = true;
+            }
+            matched |= out[op];
+        }
+        if (!matched) Arrays.fill(out, true);
+        return out;
+    }
+
+    /**
+     * Every instruction: [address, containing function entry or null, text, [scalars],
+     * [[to, ref type, operand]...], [[operand, start, length, "address" | "scalar", value]...]].
+     * A reference on the mnemonic has operand -1.
+     *
+     * The text is Instruction.toString()'s, built here from the same parts so that each number's place in
+     * it is known. The last list is the numbers that may depend on where the code was placed: every
+     * address, and the scalars of an operand that has a memory or external reference or that a relocation
+     * writes. stackmap masks them to hash a function (src/adapters/ghidra/normalize.ts), where the rules
+     * for what to mask are; change both together. Stack and register references don't count: a stack
+     * offset is part of what the code does.
+     */
     private void instructions() throws Exception {
         Listing listing = currentProgram.getListing();
+        AddressSet relocated = relocatedBytes();
         w.name("instructions").beginArray();
         InstructionIterator it = listing.getInstructions(true);
         while (it.hasNext()) {
@@ -617,7 +668,14 @@ public class StackmapExport extends GhidraScript {
             w.value(addr(ins.getAddress()));
             Function f = listing.getFunctionContaining(ins.getAddress());
             w.value(f == null ? null : addr(f.getEntryPoint()));
-            w.value(ins.toString());
+            boolean[] placed = relocatedOperands(ins, relocated);
+            Reference[] references = ins.getReferencesFrom();
+            for (Reference r : references) {
+                int op = r.getOperandIndex();
+                if (op >= 0 && op < placed.length && (r.isMemoryReference() || r.isExternalReference())) placed[op] = true;
+            }
+            List<Object[]> numbers = new ArrayList<>();
+            w.value(instructionText(ins, placed, numbers));
             w.beginArray();
             for (int op = 0; op < ins.getNumOperands(); op++) {
                 for (Object o : ins.getOpObjects(op)) {
@@ -626,13 +684,48 @@ public class StackmapExport extends GhidraScript {
             }
             w.endArray();
             w.beginArray();
-            for (Reference r : ins.getReferencesFrom()) {
-                w.beginArray().value(addr(r.getToAddress())).value(r.getReferenceType().getName()).endArray();
+            for (Reference r : references) {
+                w.beginArray().value(addr(r.getToAddress())).value(r.getReferenceType().getName()).value(r.getOperandIndex()).endArray();
+            }
+            w.endArray();
+            w.beginArray();
+            for (Object[] n : numbers) {
+                w.beginArray().value((Integer) n[0]).value((Integer) n[1]).value((Integer) n[2]).value((String) n[3]).value((String) n[4]).endArray();
             }
             w.endArray();
             w.endArray();
         }
         w.endArray();
+    }
+
+    /** An instruction's text, adding to `numbers` each address in it and each scalar in a `placed` operand. */
+    private String instructionText(Instruction ins, boolean[] placed, List<Object[]> numbers) {
+        StringBuilder text = new StringBuilder(ins.getMnemonicString());
+        String separator = ins.getSeparator(0);
+        if (separator != null || placed.length != 0) text.append(' ');
+        if (separator != null) text.append(separator);
+        for (int op = 0; op < placed.length; op++) {
+            List<Object> parts = ins.getDefaultOperandRepresentationList(op);
+            if (parts == null) {
+                text.append("<UNSUPPORTED>");
+            } else {
+                for (Object part : parts) {
+                    int start = text.length();
+                    if (part instanceof Address) {
+                        text.append("0x").append(((Address) part).toString(false));
+                        numbers.add(new Object[] { op, start, text.length() - start, "address", addr((Address) part) });
+                    } else {
+                        text.append(part);
+                        if (part instanceof Scalar && placed[op]) {
+                            numbers.add(new Object[] { op, start, text.length() - start, "scalar", hex(((Scalar) part).getUnsignedValue()) });
+                        }
+                    }
+                }
+            }
+            separator = ins.getSeparator(op + 1);
+            if (separator != null) text.append(separator);
+        }
+        return text.toString();
     }
 
     private void functions(int timeout) throws Exception {
