@@ -22,8 +22,10 @@ import ghidra.framework.Application;
 import ghidra.framework.model.ProjectLocator;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.address.AddressRange;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.data.BitFieldDataType;
 import ghidra.program.model.data.Composite;
 import ghidra.program.model.data.DataType;
@@ -31,7 +33,10 @@ import ghidra.program.model.data.DataTypeComponent;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.SourceArchive;
 import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
+import ghidra.program.model.listing.CodeUnitFormat;
+import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
@@ -42,6 +47,12 @@ import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.Reference;
+import ghidra.program.model.symbol.ReferenceIterator;
+import ghidra.program.model.symbol.ReferenceManager;
+import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolIterator;
+import ghidra.program.model.symbol.SymbolTable;
+import ghidra.program.model.symbol.SymbolType;
 
 import java.io.BufferedWriter;
 import java.io.File;
@@ -53,13 +64,17 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 public class StackmapExport extends GhidraScript {
-    static final int FORMAT_VERSION = 2;
+    static final int FORMAT_VERSION = 3;
 
     private JsonWriter w;
+    /** What each section counted, written last as the "counts" object. */
+    private final Map<String, Long> counts = new LinkedHashMap<>();
 
     private static String hex(long v) {
         return "0x" + Long.toHexString(v);
@@ -112,8 +127,13 @@ public class StackmapExport extends GhidraScript {
             Set<Long> stringAddresses = strings();
             pointerWords(stringAddresses);
             types();
+            data();
+            comments();
             instructions();
             functions(timeout);
+            w.name("counts").beginObject();
+            for (Map.Entry<String, Long> c : counts.entrySet()) w.name(c.getKey()).value(c.getValue());
+            w.endObject();
             w.name("export_seconds").value((System.currentTimeMillis() - started) / 1000.0);
             w.endObject();
         } catch (Exception e) {
@@ -397,7 +417,192 @@ public class StackmapExport extends GhidraScript {
             w.endArray();
             w.endObject();
         }
+        // Enums and typedefs: the names an analyst gave to values and to types. Composites are listed above.
+        java.util.Iterator<DataType> all = dtm.getAllDataTypes();
+        while (all.hasNext()) {
+            monitor.checkCancelled();
+            DataType t = all.next();
+            if (t instanceof ghidra.program.model.data.Enum) {
+                ghidra.program.model.data.Enum e = (ghidra.program.model.data.Enum) t;
+                typeHeader(e, "enum");
+                w.name("values").beginArray();
+                for (String name : e.getNames()) {
+                    String comment = e.getComment(name);
+                    w.beginObject();
+                    w.name("name").value(name);
+                    // A decimal string: an enum value is a 64-bit long, which a JSON number can't hold exactly.
+                    w.name("value").value(Long.toString(e.getValue(name)));
+                    w.name("comment").value(comment == null || comment.isEmpty() ? null : comment);
+                    w.endObject();
+                }
+                w.endArray();
+                w.endObject();
+            } else if (t instanceof TypeDef) {
+                TypeDef td = (TypeDef) t;
+                typeHeader(td, "typedef");
+                // The type the typedef names directly; a chain of typedefs is followed through base_type_path.
+                DataType base = td.getDataType();
+                w.name("base_type").value(base == null ? null : base.getName());
+                w.name("base_type_path").value(base == null ? null : base.getPathName());
+                w.endObject();
+            }
+        }
         w.endArray();
+    }
+
+    /** Opens an enum's or a typedef's row with the fields every type has. */
+    private void typeHeader(DataType t, String kind) throws Exception {
+        w.beginObject();
+        w.name("path").value(t.getPathName());
+        w.name("name").value(t.getName());
+        w.name("kind").value(kind);
+        w.name("size").value(t.getLength());
+        w.name("alignment").value(t.getAlignment());
+        w.name("description").value(t.getDescription());
+        SourceArchive src = t.getSourceArchive();
+        w.name("source_archive").value(src == null ? null : src.getName());
+    }
+
+    /**
+     * Every label that isn't on an instruction: defined data with its symbol (a global), and labels on bytes
+     * Ghidra hasn't typed, which carry no type. Dynamic labels (DAT_..., s_..., PTR_...) are included, since
+     * pseudocode names data by them. Each row carries every reference to an address it covers and from one.
+     * A label on an instruction is code, served by the functions section, and is only counted here, as are
+     * labels outside memory (external symbols) and defined data that has no label at all.
+     */
+    private void data() throws Exception {
+        Listing listing = currentProgram.getListing();
+        SymbolTable symbols = currentProgram.getSymbolTable();
+        ReferenceManager refs = currentProgram.getReferenceManager();
+        long exported = 0, onInstructions = 0, notInMemory = 0;
+        w.name("data").beginArray();
+        SymbolIterator it = symbols.getAllSymbols(true);
+        while (it.hasNext()) {
+            monitor.checkCancelled();
+            Symbol s = it.next();
+            if (!SymbolType.LABEL.equals(s.getSymbolType())) continue;
+            Address a = s.getAddress();
+            if (s.isExternal() || !a.isMemoryAddress()) {
+                notInMemory++;
+                continue;
+            }
+            if (listing.getInstructionContaining(a) != null) {
+                onInstructions++;
+                continue;
+            }
+            Data d = listing.getDefinedDataAt(a);
+            Data container = d == null ? listing.getDefinedDataContaining(a) : null;
+            w.beginObject();
+            w.name("address").value(addr(a));
+            w.name("name").value(s.getName(true));
+            w.name("primary").value(s.isPrimary());
+            w.name("source").value(s.getSource().toString());
+            w.name("type").value(d == null ? null : d.getDataType().getName());
+            w.name("type_path").value(d == null ? null : d.getDataType().getPathName());
+            if (d == null) w.name("size").nullValue();
+            else w.name("size").value(d.getLength());
+            // A label inside a defined data item, not at its start: the item it is inside.
+            w.name("inside").value(container == null ? null : addr(container.getAddress()));
+            w.name("value").value(d == null ? null : render(d));
+            AddressSetView span = d == null ? new AddressSet(a) : new AddressSet(d.getMinAddress(), d.getMaxAddress());
+            // [from, to, ref type]; "to" may be inside the item (a field of a struct, an element of an array).
+            w.name("refs_to").beginArray();
+            AddressIterator targets = refs.getReferenceDestinationIterator(span, true);
+            while (targets.hasNext()) {
+                Address to = targets.next();
+                ReferenceIterator incoming = refs.getReferencesTo(to);
+                while (incoming.hasNext()) reference(incoming.next());
+            }
+            w.endArray();
+            w.name("refs_from").beginArray();
+            AddressIterator sources = refs.getReferenceSourceIterator(span, true);
+            while (sources.hasNext()) {
+                for (Reference r : refs.getReferencesFrom(sources.next())) reference(r);
+            }
+            w.endArray();
+            w.endObject();
+            exported++;
+        }
+        w.endArray();
+        long unlabeled = 0;
+        DataIterator defined = listing.getDefinedData(true);
+        while (defined.hasNext()) {
+            monitor.checkCancelled();
+            if (symbols.getPrimarySymbol(defined.next().getAddress()) == null) unlabeled++;
+        }
+        counts.put("data_labels", exported);
+        counts.put("labels_on_instructions", onInstructions);
+        counts.put("labels_not_in_memory", notInMemory);
+        counts.put("defined_data_without_label", unlabeled);
+    }
+
+    private void reference(Reference r) throws Exception {
+        w.beginArray().value(addr(r.getFromAddress())).value(addr(r.getToAddress())).value(r.getReferenceType().getName()).endArray();
+    }
+
+    /**
+     * A data item's value as Ghidra's listing renders it: numbers, strings, and pointers as the labels they
+     * point at. A structure or array has no rendering of its own (Ghidra's is empty), so its components are
+     * rendered one by one, structure members as name=value.
+     */
+    private String render(Data d) {
+        int n = d.getNumComponents();
+        if (n <= 0 || d.hasStringValue()) return CodeUnitFormat.DEFAULT.getDataValueRepresentationString(d);
+        boolean named = d.getBaseDataType() instanceof Composite;
+        StringBuilder out = new StringBuilder("{");
+        for (int i = 0; i < n; i++) {
+            Data c = d.getComponent(i);
+            if (i > 0) out.append(", ");
+            if (named) out.append(c.getFieldName()).append('=');
+            out.append(render(c));
+        }
+        return out.append('}').toString();
+    }
+
+    /**
+     * Every comment of every kind (plate, pre, eol, post, repeatable), each at its own address: in memory,
+     * then on external symbols, whose addresses a walk over memory doesn't reach. Commented addresses
+     * found by neither are counted.
+     */
+    private void comments() throws Exception {
+        Listing listing = currentProgram.getListing();
+        long total = 0, addresses = 0;
+        w.name("comments").beginArray();
+        AddressIterator it = listing.getCommentAddressIterator(currentProgram.getMemory(), true);
+        while (it.hasNext()) {
+            monitor.checkCancelled();
+            total += commentsAt(listing, it.next());
+            addresses++;
+        }
+        Set<Address> externals = new HashSet<>();
+        SymbolIterator external = currentProgram.getSymbolTable().getExternalSymbols();
+        while (external.hasNext()) {
+            monitor.checkCancelled();
+            Address a = external.next().getAddress();
+            if (!externals.add(a)) continue;
+            int written = commentsAt(listing, a);
+            total += written;
+            if (written > 0) addresses++;
+        }
+        w.endArray();
+        counts.put("comments", total);
+        counts.put("comment_addresses_not_exported", listing.getCommentAddressCount() - addresses);
+    }
+
+    /** Writes the comments at one address and returns how many there were. */
+    private int commentsAt(Listing listing, Address a) throws Exception {
+        int written = 0;
+        for (CommentType type : CommentType.values()) {
+            String text = listing.getComment(type, a);
+            if (text == null) continue;
+            w.beginObject();
+            w.name("address").value(addr(a));
+            w.name("kind").value(type.name().toLowerCase(Locale.ROOT));
+            w.name("text").value(text);
+            w.endObject();
+            written++;
+        }
+        return written;
     }
 
     /** Every instruction: [address, containing function entry or null, text, [scalars], [[to, ref type]...]]. */
@@ -516,12 +721,10 @@ public class StackmapExport extends GhidraScript {
             decomp.dispose();
         }
         w.endArray();
-        w.name("counts").beginObject();
-        w.name("functions").value(total);
-        w.name("function_bytes").value(functionBytes);
-        w.name("decompiled").value(ok);
-        w.name("decompile_failed").value(failed);
-        w.name("decompile_timeout").value(timedOut);
-        w.endObject();
+        counts.put("functions", (long) total);
+        counts.put("function_bytes", functionBytes);
+        counts.put("decompiled", (long) ok);
+        counts.put("decompile_failed", (long) failed);
+        counts.put("decompile_timeout", (long) timedOut);
     }
 }
