@@ -3,6 +3,7 @@ import { existsSync, renameSync, rmSync, statSync } from "node:fs";
 import { COMMENT_KINDS, COUNT_KEYS, FORMAT_VERSION, ROW_SECTIONS, VALUE_KEYS, type RowSection } from "./format.js";
 import { readExport } from "./stream.js";
 import { addressKey, keyOf, parseAddress } from "./address.js";
+import { hashInstructions, maskNumbers, type OperandNumber } from "./normalize.js";
 
 /**
  * A Ghidra export is JSON (one file per program, written beside its .gpr) and can be hundreds of
@@ -13,14 +14,14 @@ import { addressKey, keyOf, parseAddress } from "./address.js";
  * Bump INDEX_VERSION whenever the tables change, so an index built by an older stackmap is rebuilt
  * instead of queried with the wrong shape.
  */
-export const INDEX_VERSION = 3;
+export const INDEX_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE functions (
   entry TEXT PRIMARY KEY, entry_key TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, signature TEXT,
-  calling_convention TEXT, noreturn INTEGER NOT NULL, thunk_of TEXT, source TEXT,
-  computed_calls_unresolved INTEGER NOT NULL, decompile TEXT NOT NULL, decompile_error TEXT, pseudocode TEXT
+  calling_convention TEXT, noreturn INTEGER NOT NULL, thunk_of TEXT, source TEXT NOT NULL,
+  computed_calls_unresolved INTEGER NOT NULL, decompile TEXT NOT NULL, decompile_error TEXT, pseudocode TEXT, hash TEXT
 );
 CREATE TABLE function_bodies (entry TEXT NOT NULL, lo TEXT NOT NULL, hi TEXT NOT NULL, lo_key TEXT NOT NULL, hi_key TEXT NOT NULL);
 CREATE TABLE function_refs (entry TEXT NOT NULL, from_addr TEXT NOT NULL, from_fn TEXT, ref_type TEXT NOT NULL, is_call INTEGER NOT NULL);
@@ -55,9 +56,16 @@ CREATE TABLE memory_blocks (
 );
 `;
 
+/**
+ * Each function's instructions with placement masked, for hashing. A temporary table, so it is not part
+ * of the index and goes away with the connection that builds it.
+ */
+const MASKED = "CREATE TEMP TABLE masked_instructions (fn TEXT NOT NULL, addr_key TEXT NOT NULL, addr TEXT NOT NULL, text TEXT NOT NULL)";
+
 const INDEXES = `
 CREATE INDEX functions_name ON functions (name);
 CREATE INDEX functions_key ON functions (entry_key);
+CREATE INDEX functions_hash ON functions (hash);
 CREATE INDEX function_bodies_entry ON function_bodies (entry);
 CREATE INDEX function_bodies_range ON function_bodies (lo_key, hi_key);
 CREATE INDEX function_refs_entry ON function_refs (entry);
@@ -112,6 +120,7 @@ interface Inserts {
   ref: StatementSync;
   callee: StatementSync;
   instruction: StatementSync;
+  masked: StatementSync;
   scalar: StatementSync;
   insRef: StatementSync;
   string: StatementSync;
@@ -140,12 +149,14 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
   try {
     db.exec("PRAGMA journal_mode = OFF");
     db.exec(SCHEMA);
+    db.exec(MASKED);
     const insert: Inserts = {
-      function: db.prepare("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+      function: db.prepare("INSERT INTO functions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)"),
       body: db.prepare("INSERT INTO function_bodies VALUES (?,?,?,?,?)"),
       ref: db.prepare("INSERT INTO function_refs VALUES (?,?,?,?,?)"),
       callee: db.prepare("INSERT INTO function_callees VALUES (?,?)"),
       instruction: db.prepare("INSERT INTO instructions VALUES (?,?,?,?)"),
+      masked: db.prepare("INSERT INTO masked_instructions VALUES (?,?,?,?)"),
       scalar: db.prepare("INSERT INTO instruction_scalars VALUES (?,?)"),
       insRef: db.prepare("INSERT INTO instruction_refs VALUES (?,?,?)"),
       string: db.prepare("INSERT INTO strings VALUES (?,?,?,?,?,?)"),
@@ -186,6 +197,7 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
         addRow(insert, key as RowSection, value, `${exportPath}: ${key}[${index}]`);
       },
     });
+    hashFunctions(db, exportPath);
     db.exec("COMMIT");
     db.exec(INDEXES);
 
@@ -210,6 +222,29 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
   return { rows, seconds: (Date.now() - started) / 1000 };
 }
 
+/** Give every function the hash of its instructions, in address order. One with none keeps a null hash. */
+function hashFunctions(db: DatabaseSync, exportPath: string): void {
+  db.exec("CREATE INDEX temp.masked_instructions_fn ON masked_instructions (fn, addr_key)");
+  const update = db.prepare("UPDATE functions SET hash = ? WHERE entry = ?");
+  let entry: string | null = null;
+  let body: Array<{ address: string; masked: string }> = [];
+  const finish = () => {
+    if (entry === null) return;
+    if (Number(update.run(hashInstructions(body), entry).changes) !== 1) {
+      throw new Error(`${exportPath}: instructions are in a function at ${entry}, but the functions section has none there`);
+    }
+  };
+  for (const row of db.prepare("SELECT fn, addr, text FROM masked_instructions ORDER BY fn, addr_key").iterate() as Iterable<Record<string, unknown>>) {
+    if (row.fn !== entry) {
+      finish();
+      entry = row.fn as string;
+      body = [];
+    }
+    body.push({ address: row.addr as string, masked: row.text as string });
+  }
+  finish();
+}
+
 function addRow(insert: Inserts, section: RowSection, row: unknown, where: string): void {
   switch (section) {
     case "functions": {
@@ -224,7 +259,7 @@ function addRow(insert: Inserts, section: RowSection, row: unknown, where: strin
         maybeStr(r.calling_convention, `${where}.calling_convention`),
         bool(r.noreturn, `${where}.noreturn`),
         maybeStr(r.thunk_of, `${where}.thunk_of`),
-        maybeStr(r.source, `${where}.source`),
+        str(r.source, `${where}.source`),
         int(r.computed_calls_unresolved, `${where}.computed_calls_unresolved`),
         str(r.decompile, `${where}.decompile`),
         maybeStr(r.decompile_error, `${where}.decompile_error`),
@@ -250,14 +285,32 @@ function addRow(insert: Inserts, section: RowSection, row: unknown, where: strin
       return;
     }
     case "instructions": {
-      const [addr, fn, text, scalars, refs] = arr(row, where);
+      const [addr, fn, text, scalars, refs, numbers] = arr(row, where);
       const at = str(addr, `${where}[0]`);
-      insert.instruction.run(at, keyOf(at, `${where}[0]`), maybeStr(fn, `${where}[1]`), str(text, `${where}[2]`));
+      const key = keyOf(at, `${where}[0]`);
+      const entry = maybeStr(fn, `${where}[1]`);
+      const shown = str(text, `${where}[2]`);
+      insert.instruction.run(at, key, entry, shown);
       for (const s of arr(scalars, `${where}[3]`)) insert.scalar.run(at, str(s, `${where}[3][]`));
-      for (const ref of arr(refs, `${where}[4]`)) {
-        const [to, type] = arr(ref, `${where}[4][]`);
-        insert.insRef.run(at, str(to, `${where}[4][][0]`), str(type, `${where}[4][][1]`));
-      }
+      const references = arr(refs, `${where}[4]`).map((ref) => {
+        const [to, type, operand] = arr(ref, `${where}[4][]`);
+        const target = str(to, `${where}[4][][0]`);
+        insert.insRef.run(at, target, str(type, `${where}[4][][1]`));
+        return { to: target, operand: int(operand, `${where}[4][][2]`) };
+      });
+      const operandNumbers = arr(numbers, `${where}[5]`).map((n): OperandNumber => {
+        const [operand, start, length, kind, value] = arr(n, `${where}[5][]`);
+        if (kind !== "address" && kind !== "scalar") throw new Error(`${where}[5][][3]: expected address or scalar, got ${JSON.stringify(kind)}`);
+        return {
+          operand: int(operand, `${where}[5][][0]`),
+          start: int(start, `${where}[5][][1]`),
+          length: int(length, `${where}[5][][2]`),
+          kind,
+          value: str(value, `${where}[5][][4]`),
+        };
+      });
+      const masked = maskNumbers(shown, operandNumbers, references, where);
+      if (entry !== null) insert.masked.run(entry, key, at, masked);
       return;
     }
     case "strings": {
