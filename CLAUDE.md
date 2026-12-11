@@ -450,8 +450,8 @@ mismatch, and both are reported on read. Note ids that could leave the notes dir
 (`checkId`).
 
 `src/notes/schemas.ts` holds the shipped schemas as `name@version`: `struct_field_list@2`,
-`offset_table@1`, `algorithm_params@1`, and `problem-report@1`. The `ask` section of
-`house-rules/default.md` names `problem-report@1`, so a version bump changes that bullet too.
+`offset_table@1`, `algorithm_params@1`, and `problem_report@1`. The `ask` section of
+`house-rules/default.md` names `problem_report@1`, so a version bump changes that bullet too.
 `notes-test` pins a sha256 of each one's JSON Schema, so changing a shape means a new version, never
 an edit under the old one. Records of another version, or that fail validation, are reported in
 `note_query`'s `invalid` and `note_get`'s `validation`, never treated as current.
