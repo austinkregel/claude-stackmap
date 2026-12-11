@@ -202,18 +202,23 @@ Container bindings are read from container calls (`bind`, `bindIf`, `singleton`,
 from `#[Bind]` / `#[BindWhen]` on a class or interface. A class or interface carrying only
 `#[Singleton]` or `#[Scoped]` is bound to itself. Each container edge has a `lifetime`: `bind`,
 `singleton` (also `instance()`, `$singletons`, and `#[Singleton]` on the declaration), or `scoped`.
+A `$singletons` list entry (`Foo::class` with no key) binds `Foo` to itself; a `$bindings` list entry
+is a computed abstract, because Laravel binds it under its integer key.
 A contextual attribute is one in `Illuminate\Container\Attributes\` or a scanned class implementing
-`Illuminate\Contracts\Container\ContextualAttribute`; only constructor parameters are read, and the
-edge needs the parameter's declared class.
+`Illuminate\Contracts\Container\ContextualAttribute`; on a constructor parameter it is a contextual
+edge that needs the parameter's class, or the parameter by name (`$timezone`) when its type isn't a
+single class.
 
 `tags` lists the container tags a `tag()` call puts the symbol in, each with its call site.
 
 Plus `caveats`: runtime-computed binding sites, skipped lookalike calls, the directories that were
-scanned, and the sites read but not turned into edges: `$bindings`/`$singletons` on a class whose
-ancestry leaves the scanned code, constructor-parameter attributes that can't be classified,
-contextual attributes on a parameter without a class type or outside a named class, and `tag()` calls
-with a computed class or tag. **An empty list plus an empty `caveats` is a real negative; an empty
-list with caveats is not.**
+scanned, `tag()` calls with a computed class or tag, and the sites read but not turned into edges:
+`$bindings`/`$singletons` on a class whose ancestry leaves the scanned code, constructor-parameter
+attributes that can't be classified, contextual attributes on a method, function, or closure
+parameter, and ones on a constructor outside a named class. For these four, each caveat gives the
+project-wide count (the counter in `stackmap_indexes`) and names only the sites in the class being
+resolved. **An empty list plus an empty `caveats` is a real negative; an empty list with caveats is
+not.**
 
 Reports `exists: false` when PSR-4 resolves a path that isn't on disk.
 
@@ -235,7 +240,9 @@ that couldn't answer. `kind` selects what to return:
 
 `filter` is a case-insensitive substring matched against abstract, concrete, context, and
 declaring file. Paged, default 100 rows. Response counts rows per kind and how many have
-`computedAbstract: true`.
+`computedAbstract: true`. `caveats` carries, per project, the counts of sites read but not turned
+into edges (the four kinds listed under `stackmap_resolve`, and computed `tag()` calls), without the
+sites.
 
 Edge flags:
 
@@ -619,8 +626,10 @@ start is stated in the freshness context.
 - **Receiver detection is a whitelist.** `$this->app`, `$app`, `$container`, `$this->container`,
   `app()`, the `App` facade, and `Container::getInstance()`, for binding calls, `when()`, `extend()`,
   and `tag()`. Anything else is skipped and counted in `skippedNonContainerCalls`.
-- **Attributes are read on declarations and constructor parameters only.** A contextual attribute on
-  a method parameter (resolved by `Container::call`) is not read.
+- **Attributes become edges on declarations and constructor parameters only.** A contextual attribute
+  on a method, function, or closure parameter is resolved only when the container calls that function
+  (`Container::call`), so it is counted in `methodParameterAttributes` and named in caveats, not made
+  an edge.
 - **PSR-4 only.** Classmap-autoloaded files resolve only if they also sit under a PSR-4 prefix.
 - **Static, not runtime.** Conditionally registered bindings are reported as declared, without
   evaluating the condition.
