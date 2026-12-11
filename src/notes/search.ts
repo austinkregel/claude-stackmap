@@ -1,7 +1,6 @@
-import type { Note, NoteStore, Drift, RootsLookup } from "./store.js";
-
-/** A note's project roots, looked up from the note's own `repo`. */
-export type RootsFor = (repo: string | null) => RootsLookup;
+import { noteDrift, type NoteDrift, type RootsFor } from "./drift.js";
+import type { FunctionsFor } from "./functions.js";
+import type { Note, NoteStore } from "./store.js";
 
 /** Standing authority per status. Retracted stays non-zero so a recorded wrong turn still surfaces. */
 export const STATUS_WEIGHT: Record<Note["status"], number> = {
@@ -19,7 +18,7 @@ const FIELD_BOOST = { title: 3, body: 1 } as const;
 export interface ScoredNote {
   note: Note;
   score: number;
-  drift: Drift[];
+  drift: NoteDrift["drift"];
   caveat: string | null;
 }
 
@@ -131,6 +130,7 @@ export function scoreNotes(
   store: NoteStore,
   query: string,
   rootsFor: RootsFor,
+  functionsFor: FunctionsFor,
   opts: { includeRetracted?: boolean; repo?: string | null } = {},
 ): ScoredNote[] {
   const notes = store.list().filter((n) => {
@@ -177,19 +177,17 @@ export function scoreNotes(
   const out: ScoredNote[] = [];
   for (const i of candidates) {
     const note = docs[i]!.note;
-    const drift = store.drift(note, rootsFor(note.repo));
-    const changed = drift.filter((x) => x.state !== "unchanged");
-    const driftFactor = drift.length === 0 ? 1 : 1 - 0.5 * (changed.length / drift.length);
+    const { drift, staleShare, changed, staleExport } = noteDrift(store, note, rootsFor, functionsFor);
+    const driftFactor = 1 - 0.5 * staleShare;
     const base = terms.length === 0 ? 1 : (acc.get(i) ?? 0);
     const score = base * STATUS_WEIGHT[note.status] * driftFactor;
 
-    const caveat = changed.length
-      ? `This conclusion predates ${changed.length} change(s) to the file(s) it describes (${changed.map((c) => `${c.path}:${c.state}`).join(", ")}). Re-verify before relying on it.`
-      : note.status === "superseded"
-        ? `Superseded by ${note.supersededBy.join(", ") || "a later note"}.`
-        : note.status === "retracted"
-          ? "Retracted — recorded as a wrong turn, kept so it is not repeated."
-          : null;
+    const standing = note.status === "superseded"
+      ? `Superseded by ${note.supersededBy.join(", ") || "a later note"}.`
+      : note.status === "retracted"
+        ? "Retracted — recorded as a wrong turn, kept so it is not repeated."
+        : null;
+    const caveat = [changed ?? standing, staleExport].filter((c) => c !== null).join(" ") || null;
 
     out.push({ note, score, drift, caveat });
   }
