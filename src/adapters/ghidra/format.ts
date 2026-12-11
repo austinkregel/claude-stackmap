@@ -3,7 +3,7 @@
  * the same name in that file; plugin-test compares them, so a change to either without the other
  * fails the suite rather than producing an export stackmap misreads.
  */
-export const FORMAT_VERSION = 3;
+export const FORMAT_VERSION = 4;
 
 /** Sections of an export that hold one row each, in the order the script writes them. */
 export const ROW_SECTIONS = ["memory_blocks", "strings", "pointer_hits", "types", "data", "comments", "instructions", "functions"] as const;
