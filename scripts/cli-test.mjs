@@ -165,6 +165,17 @@ try {
     check("a timeout exits 2 and prints the last output", r.code === 2 && r.out === "nope\n" && /TIMEOUT without matching after [2-9] attempt/.test(r.err), r.show);
     r = run("wait", "--cmd", say("nope"), "--until", "ready", "--every", "0.2", "--timeout", "0.7", "--json");
     check("--json reports the timeout", r.code === 2 && json(r)?._stats?.status === "timeout" && json(r)?.output === "nope\n" && r.err === "", r.show);
+    // An attempt cut off at the deadline must not replace the last finished attempt's output. The
+    // script prints at once on its first run and sleeps past the budget on every later one, so the
+    // cut-off happens on every machine, not only when attempts happen to land near the deadline.
+    f("slow-after-first.mjs", 'import { existsSync, readFileSync, writeFileSync } from "node:fs";\nconst file = process.argv[2];\nconst n = (existsSync(file) ? Number(readFileSync(file, "utf8")) : 0) + 1;\nwriteFileSync(file, String(n));\nif (n === 1) console.log("nope"); else setTimeout(() => console.log("late"), 3000);\n');
+    r = run("wait", "--cmd", `"${process.execPath}" slow-after-first.mjs cut-json`, "--until", "ready", "--every", "0.1", "--timeout", "1.5", "--json");
+    check("a cut-off attempt keeps the last finished output and is reported (--json)",
+      r.code === 2 && json(r)?.output === "nope\n" && json(r)?._stats?.cutOff === true && typeof json(r)?.cutOffOutput === "string" && json(r)?._stats?.attempts === 2, r.show);
+    r = run("wait", "--cmd", `"${process.execPath}" slow-after-first.mjs cut-text`, "--until", "ready", "--every", "0.1", "--timeout", "1.5");
+    check("a cut-off attempt keeps the last finished output and is reported", r.code === 2 && r.out === "nope\n" && /attempt 2 was cut off at the deadline/.test(r.err), r.show);
+    r = run("wait", "--cmd", `"${process.execPath}" -e "console.log('ready'); setTimeout(() => {}, 3000)"`, "--until", "ready", "--every", "0.1", "--timeout", "1", "--json");
+    check("--until still matches what a cut-off command printed before the deadline", r.code === 0 && json(r)?._stats?.status === "satisfied" && /ready/.test(json(r)?.output ?? ""), r.show);
     r = run("wait", "--cmd", say("boom"), "--fail", "boom", "--json");
     check("--json reports a --fail match", r.code === 1 && json(r)?._stats?.status === "failed", r.show);
     r = run("wait", "--until", "x");
