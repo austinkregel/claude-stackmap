@@ -236,8 +236,10 @@ container + contextual + extension; declaration edges come only when asked for.
 non-container receiver, and which directories were scanned. Any code path that cannot extract
 something adds a caveat or a `stats()` counter (`computedAbstractSites`,
 `skippedNonContainerCalls`, `closureBindings`, `computedTagCalls`, `undeterminedProviderProperties`,
-`undeterminedParameterAttributes`, `contextualAttributesWithoutClassType`,
-`unownedConstructorAttributes`) — never `continue` silently.
+`undeterminedParameterAttributes`, `methodParameterAttributes`, `unownedConstructorAttributes`) —
+never `continue` silently. For the last four, a resolve names only the sites in the class being
+resolved, plus the project-wide count; `tableCaveats()` (what `stackmap_bindings` returns) gives the
+counts only.
 
 ### PHP extraction: receiver whitelist, and what may be inferred
 
@@ -259,13 +261,17 @@ other files.
 
 Reading a service provider's `$bindings`/`$singletons` and the container attributes is direct
 extraction of bindings as written, not that inference. An entry that isn't a literal
-`Abstract::class => Concrete::class` pair is a computed abstract with its source text. Whether a
+`Abstract::class => Concrete::class` pair is a computed abstract with its source text, except a
+`$singletons` list entry `Foo::class`, which Application binds to itself. Whether a
 class is a service provider (extends `Illuminate\Support\ServiceProvider` directly or through
 scanned parents) and whether a constructor-parameter attribute is contextual (in
 `Illuminate\Container\Attributes\`, or a scanned class implementing
 `Illuminate\Contracts\Container\ContextualAttribute`) are decided over every root's
 declarations. A chain that leaves the scanned code is counted and named in caveats, never guessed.
-PHP's own attributes (`\SensitiveParameter`, …) are neither edges nor counted.
+PHP's own attributes (`\SensitiveParameter`, …) are neither edges nor counted. A contextual
+attribute on a constructor parameter whose type isn't a single class needs `$name` (needsKind
+`variable`), as `needs('$name')` does. One on a method, function, or closure parameter is counted
+in `methodParameterAttributes`, never an edge.
 
 Declarations are parsed from every file matching `DECL_HINT`. `DECL_RE` is line-anchored so
 `Foo::class`, `self::class`, and docblock prose can't match; it steps over attribute groups written
