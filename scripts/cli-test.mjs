@@ -5,7 +5,7 @@
  */
 import { execFileSync } from "node:child_process";
 import crossSpawn from "cross-spawn";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,6 +174,18 @@ try {
       r.code === 2 && json(r)?.output === "nope\n" && json(r)?._stats?.cutOff === true && typeof json(r)?.cutOffOutput === "string" && json(r)?._stats?.attempts === 2, r.show);
     r = run("wait", "--cmd", `"${process.execPath}" slow-after-first.mjs cut-text`, "--until", "ready", "--every", "0.1", "--timeout", "1.5");
     check("a cut-off attempt keeps the last finished output and is reported", r.code === 2 && r.out === "nope\n" && /attempt 2 was cut off at the deadline/.test(r.err), r.show);
+    // A timeout kills everything the command started, not only the shell. `&&` keeps the shell alive
+    // above node under both sh and cmd.exe, which is the case a shell-only kill leaves running.
+    f("hang-with-pid.mjs", 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], String(process.pid));\nsetTimeout(() => {}, 8000);\n');
+    r = run("wait", "--cmd", `"${process.execPath}" hang-with-pid.mjs hang.pid && "${process.execPath}" --version`, "--until", "ready", "--every", "0.1", "--timeout", "1", "--json");
+    const hungPid = Number(readFileSync(join(dir, "hang.pid"), "utf8"));
+    let survived = true;
+    try {
+      process.kill(hungPid, 0);
+    } catch (err) {
+      survived = err.code !== "ESRCH";
+    }
+    check("a timeout kills the command's whole process tree, not only the shell", r.code === 2 && Number.isInteger(hungPid) && hungPid > 0 && !survived, `${r.show}; pid ${hungPid} survived: ${survived}`);
     // A script file, not an inline -e: a `>` in the command line is a redirect to cmd.exe on Windows.
     f("ready-then-hang.mjs", 'console.log("ready");\nsetTimeout(() => {}, 3000);\n');
     r = run("wait", "--cmd", `"${process.execPath}" ready-then-hang.mjs`, "--until", "ready", "--every", "0.1", "--timeout", "1", "--json");
