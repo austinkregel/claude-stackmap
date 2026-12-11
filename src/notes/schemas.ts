@@ -55,7 +55,7 @@ export const NOTE_SCHEMAS: readonly NoteSchema[] = [
     }),
   },
   {
-    name: "problem-report",
+    name: "problem_report",
     version: 1,
     description:
       "A problem with the task or its environment, reported instead of guessed around: kind (missing-file, bad-credential, tool-failed-silently, environment, or other) and blocking (true when the work stopped because of it, false when it carried on around it). " +
