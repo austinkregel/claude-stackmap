@@ -100,7 +100,7 @@ const ghidraRoot = join(sandbox, "bin-project");
   write(ghidraRoot, "binaries.gpr", "");
   const stat = statSync(join(db, "db.7.gbf"));
   write(ghidraRoot, "binaries.stackmap/game.exe.json", JSON.stringify({
-    format_version: 2,
+    format_version: 3,
     exporter: { script: "StackmapExport", ghidra_version: "12.1.3", exported_at: "2026-09-17T00:00:00Z", decompile_timeout_seconds: 60 },
     project: { location: `${ghidraRoot}/`, name: "binaries", gpr: join(ghidraRoot, "binaries.gpr") },
     program_database: { file_id: "fileid7", folder: "00/~00000000.db", file: "db.7.gbf", version: 7, size: stat.size, mtime_ms: stat.mtimeMs },
@@ -126,7 +126,21 @@ const ghidraRoot = join(sandbox, "bin-project");
       path: "/game.pdb/SaveHeader/Slot", name: "Slot", kind: "union", size: 4, zero_length: false, alignment: 4,
       packing_enabled: true, explicit_packing: -1, description: null, source_archive: "game.exe",
       fields: [{ name: "index", offset: 0, size: 4, type: "uint", type_path: "/uint", comment: null }],
+    }, {
+      path: "/game.pdb/Difficulty", name: "Difficulty", kind: "enum", size: 4, alignment: 4, description: null, source_archive: "game.exe",
+      values: [{ name: "EASY", value: "0", comment: null }, { name: "NIGHTMARE", value: "4", comment: "no saves" }],
     }],
+    data: [
+      { address: "0x402000", name: "s_SAVE.WAD_00402000", primary: true, source: "DEFAULT", type: null, type_path: null, size: null, inside: null, value: null,
+        refs_to: [["0x401006", "0x402000", "DATA"], ["0x403000", "0x402000", "DATA"]], refs_from: [] },
+      { address: "0x403000", name: "g_save_path", primary: true, source: "USER_DEFINED", type: "char *", type_path: "/char *", size: 4, inside: null, value: "s_SAVE.WAD_00402000",
+        refs_to: [], refs_from: [["0x403000", "0x402000", "DATA"]] },
+    ],
+    comments: [
+      { address: "0x401000", kind: "plate", text: "Reads the save slot." },
+      { address: "0x401006", kind: "eol", text: "the save archive" },
+      { address: "0x402000", kind: "repeatable", text: "opened by every save" },
+    ],
     instructions: [
       ["0x401000", "0x401000", "PUSH EBP", [], []],
       ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], []],
@@ -138,7 +152,10 @@ const ghidraRoot = join(sandbox, "bin-project");
       refs_to: [["0x401500", "0x401400", "UNCONDITIONAL_CALL", true]], callees: [], computed_calls_unresolved: 2,
       decompile: "ok", pseudocode: "int load_save(char *path)\n{\n  return 0;\n}\n",
     }],
-    counts: { functions: 1, function_bytes: 16, decompiled: 1, decompile_failed: 0, decompile_timeout: 0 },
+    counts: {
+      data_labels: 2, labels_on_instructions: 0, labels_not_in_memory: 0, defined_data_without_label: 0, comments: 3, comment_addresses_not_exported: 0,
+      functions: 1, function_bytes: 16, decompiled: 1, decompile_failed: 0, decompile_timeout: 0,
+    },
     export_seconds: 0.2,
   }));
 }
@@ -164,10 +181,10 @@ try {
   try {
     const listed = (await client.listTools()).tools;
     const names = listed.map((t) => t.name).sort().join();
-    check("lists all twenty-one tools", names === [
+    check("lists all twenty-two tools", names === [
       "note_get", "note_query", "note_schemas", "note_search", "note_supersede", "note_write",
       "plan_add_task", "plan_close", "plan_create", "plan_list", "plan_resolve_task", "plan_select", "plan_status", "plan_update_task",
-      "stackmap_add_index", "stackmap_bindings", "stackmap_get_function", "stackmap_get_type", "stackmap_indexes", "stackmap_resolve", "stackmap_xref",
+      "stackmap_add_index", "stackmap_bindings", "stackmap_get_data", "stackmap_get_function", "stackmap_get_type", "stackmap_indexes", "stackmap_resolve", "stackmap_xref",
     ].join(), names);
     const interactive = listed.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
     check("only plan_resolve_task always asks the user", interactive.join() === "plan_resolve_task", interactive.join());
@@ -319,6 +336,11 @@ try {
       check("stackmap_get_function returns the function with its pseudocode, naming its program",
         fn?.program === "/game.exe" && fn?.signature === "int load_save(char *)" && fn?.pseudocode?.includes("return 0;") && fn?.computed_calls_unresolved === 2, r.show);
       check("…its callers and its disassembly", fn?.callers?.[0]?.from === "0x401500" && fn?.disassembly?.length === 3, JSON.stringify({ callers: fn?.callers, disassembly: fn?.disassembly }));
+      check("…its plate comment, and an instruction's comment inline", fn?.plate_comment === "Reads the save slot." && fn?.disassembly?.[2]?.comments?.[0]?.text === "the save archive" && !r.text.includes("opened by every save"), JSON.stringify(fn));
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], related_comments: true });
+      check("related_comments adds the comments at what the function references", r.body?.results?.[0]?.value?.matches?.[0]?.related_comments?.some((c) => c.address === "0x402000" && c.kind === "repeatable"), r.show);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], related_comments: "yes" });
+      check("related_comments must be a boolean", r.isError && /'related_comments' must be true or false, got "yes"/.test(r.text), r.show);
       r = await call("stackmap_get_function", { address: "0x401008", scope: ["binary"] });
       check("…and is found by an address inside the body", r.body?.results?.[0]?.value?.matches?.[0]?.entry === "0x401000", r.show);
       r = await call("stackmap_get_function", { name: "load_save", address: "0x401000", scope: ["binary"] });
@@ -333,6 +355,30 @@ try {
       check("…and an anonymous member nested with its own layout",
         type?.fields?.[2]?.anonymous === true && type.fields[2].name === null && type.fields[2].layout?.name === "Slot" && type.fields[2].layout.fields[0].name === "index",
         JSON.stringify(type?.fields?.[2]));
+
+      r = await call("stackmap_get_type", { name: "Difficulty", scope: ["binary"] });
+      check("stackmap_get_type returns an enum with its values", JSON.stringify(r.body?.results?.[0]?.value?.matches?.[0]?.values) === '[{"name":"EASY","value":"0","comment":null},{"name":"NIGHTMARE","value":"4","comment":"no saves"}]', r.show);
+
+      r = await call("stackmap_get_data", { name: "g_save_path", scope: ["binary"] });
+      const global = r.body?.results?.[0]?.value?.matches?.[0];
+      check("stackmap_get_data returns a global with its type, size and value", global?.program === "/game.exe" && global?.type === "char *" && global?.size === 4 && global?.value === "s_SAVE.WAD_00402000", r.show);
+      check("…and its references, Ghidra's and stackmap's pointer scan's, naming the label they reach",
+        JSON.stringify(global?.references?.from?.map((x) => [x.via, x.data?.name])) === '[["reference","s_SAVE.WAD_00402000"],["pointer word (4 bytes)","s_SAVE.WAD_00402000"]]', JSON.stringify(global?.references));
+      r = await call("stackmap_get_data", { address: "0x402000", scope: ["binary"] });
+      const label = r.body?.results?.[0]?.value?.matches?.[0];
+      check("…a label on untyped bytes is found by address, with its repeatable comment marked",
+        label?.type === null && label?.value === null && label?.comments?.[0]?.kind === "repeatable" && label?.references?.to?.some((x) => x.function?.name === "load_save"), r.show);
+      r = await call("stackmap_get_data", { name: "g_save_path", scope: ["binary"], max_bytes: 4 });
+      check("…and max_bytes cuts the value, reporting the full size",
+        r.body?.results?.[0]?.value?.matches?.[0]?.value === "s_SA" && JSON.stringify(r.body.results[0].value.matches[0].value_cut) === '{"shown_bytes":4,"full_bytes":19}', r.show);
+      r = await call("stackmap_get_data", { name: "g_save_path", scope: ["binary"], max_bytes: "4" });
+      check("a max_bytes that isn't a number is an error", r.isError && /'max_bytes' must be a number of at least 1, got "4"/.test(r.text), r.show);
+      r = await call("stackmap_get_data", { scope: ["binary"] });
+      check("stackmap_get_data needs a name or an address", r.isError && /pass exactly one of 'name' or 'address'/.test(r.text), r.show);
+      // A PHP project in scope answers for itself; the Ghidra one still answers.
+      r = await call("stackmap_get_data", { name: "g_save_path", scope: ["binary", "other"] });
+      check("a Laravel project can't answer stackmap_get_data, and says which capability is missing",
+        r.body?.results?.[0]?.value?.matches?.length === 1 && r.body?.results?.[1]?.error?.includes('stackmap_get_data needs the "data" capability, which index "other" (adapter "laravel")'), r.show);
 
       r = await call("stackmap_xref", { string: "SAVE.WAD", scope: ["binary"], context: 1 });
       let hits = r.body?.results?.[0]?.value?.hits ?? [];

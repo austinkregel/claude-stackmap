@@ -147,6 +147,23 @@ export interface StackAdapter {
  * because that is what the tools return (user decision); the older `resolve` capability keeps its
  * camelCase fields. They are async because an export is indexed on first use.
  */
+/** A comment Ghidra holds at an address: plate, pre, eol, post, or repeatable. */
+export interface CompiledComment {
+  address: string;
+  kind: string;
+  text: string;
+}
+
+/**
+ * A comment at an address that a function or data item references, or that references it. Only returned
+ * when asked for, so a repeatable comment is not repeated at every place its address is referenced.
+ * `function` and `data` name what is at that address, where the export knows.
+ */
+export interface RelatedComment extends CompiledComment {
+  function: { entry: string; name: string } | null;
+  data: { address: string; name: string } | null;
+}
+
 export interface CompiledFunction {
   program: string;
   root: string;
@@ -154,6 +171,10 @@ export interface CompiledFunction {
   entry: string;
   size: number;
   signature: string | null;
+  /** The plate comment at the entry, which Ghidra shows as the function's header. */
+  plate_comment: string | null;
+  /** The repeatable comment at the entry. */
+  repeatable_comment: string | null;
   calling_convention: string | null;
   noreturn: boolean;
   thunk_of: string | null;
@@ -165,7 +186,47 @@ export interface CompiledFunction {
   callers: Array<{ from: string; function: string | null; name: string | null }>;
   callees: Array<{ entry: string; name: string | null }>;
   data_refs: Array<{ from: string; type: string }>;
-  disassembly: Array<{ address: string; text: string }>;
+  /** Each instruction's comments other than the entry's plate and repeatable ones, which are above. */
+  disassembly: Array<{ address: string; text: string; comments?: Array<{ kind: string; text: string }> }>;
+  /** Comments at the body's instructions that `disassembly` does not reach, so are not shown. */
+  comments_outside_disassembly: number;
+  /** Comments in the body at addresses that are no instruction, such as a jump table; absent when none. */
+  other_comments?: CompiledComment[];
+  related_comments?: RelatedComment[];
+}
+
+/** One reference to or from a data item. `function` and `data` name what is at its other end. */
+export interface DataReference {
+  from: string;
+  to: string;
+  /** Ghidra's reference type; null for a pointer word, which is stackmap's scan, not a Ghidra reference. */
+  type: string | null;
+  via: string;
+  function: { entry: string; name: string } | null;
+  data: { address: string; name: string } | null;
+}
+
+export interface CompiledData {
+  program: string;
+  root: string;
+  name: string;
+  address: string;
+  primary: boolean;
+  source: string;
+  /** Null for a label on bytes Ghidra hasn't typed, which then has no size or value either. */
+  type: string | null;
+  type_path: string | null;
+  size: number | null;
+  /** For a label inside a defined data item rather than at its start: the item's address. */
+  inside: string | null;
+  /** Ghidra's rendering of the value, cut at `max_bytes` bytes of UTF-8. */
+  value: string | null;
+  /** Null when the whole value is shown; otherwise how much of it is. */
+  value_cut: { shown_bytes: number; full_bytes: number } | null;
+  /** Every comment at an address the item covers. */
+  comments: CompiledComment[];
+  references: { to: DataReference[]; from: DataReference[] };
+  related_comments?: RelatedComment[];
 }
 
 export interface TypeLayoutField {
@@ -193,6 +254,10 @@ export interface CompiledTypeLayout {
   source_archive: string | null;
   description: string | null;
   fields: TypeLayoutField[];
+  /** Enums only: each name and its value, as a decimal string (64-bit values stay exact). */
+  values?: Array<{ name: string; value: string; comment: string | null }>;
+  /** Typedefs only: the type it names directly, with that type's layout while `depth` allows. */
+  base_type?: { name: string | null; path: string | null; layout?: CompiledTypeLayout };
   caveats: string[];
 }
 
@@ -229,7 +294,11 @@ export interface SourceXrefHit {
 }
 
 export interface FunctionLookup {
-  getFunction(query: { name?: string; address?: string; limit: number; context: number }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }>;
+  getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }>;
+}
+
+export interface DataLookup {
+  getData(query: { name?: string; address?: string; limit: number; maxBytes: number; relatedComments: boolean }): Promise<{ matches: CompiledData[]; total: number; caveats: string[] }>;
 }
 
 export interface TypeLookup {
@@ -252,6 +321,7 @@ export interface IndexedAdapter {
   readonly functions: FunctionLookup | null;
   readonly types: TypeLookup | null;
   readonly xref: XrefSearch | null;
+  readonly data: DataLookup | null;
   /**
    * Release what the adapter holds open, such as database handles. The registry calls it when the
    * adapter is evicted or rebuilt. A closed adapter refuses further lookups rather than reopening.

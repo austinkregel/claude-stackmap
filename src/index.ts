@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
 import { NoteStore, type RootsLookup } from "./notes/store.js";
 import { noteWrite, noteSearch, noteGet, noteSupersede, noteQuery, noteSchemas } from "./notes/tools.js";
 import { NOTE_SCHEMAS } from "./notes/schemas.js";
-import { countArg, stringArg } from "./args.js";
+import { booleanArg, countArg, stringArg } from "./args.js";
 import { COMPARATORS } from "./notes/query.js";
 import { openStore } from "../scripts/plan-store.mjs";
 import {
@@ -264,7 +264,8 @@ const TOOLS = [
   {
     name: "stackmap_get_function",
     description:
-      "A compiled function from a Ghidra project's export: its signature, decompiled pseudocode, callers, callees, data references, and optionally its disassembly. " +
+      "A compiled function from a Ghidra project's export: its signature, plate comment, decompiled pseudocode, callers, callees, data references, and optionally its disassembly with each instruction's comments (pre, eol, post, repeatable, marked by kind). " +
+      "`comments_outside_disassembly` counts comments at instructions the returned disassembly doesn't reach, and `other_comments` lists ones at addresses that are no instruction (a jump table). A repeatable comment is shown only at its own address; set related_comments to also get the comments at the data and functions this one references. " +
       "Every answer names the program and the root it came from. A function whose pseudocode is absent says why (the export records each decompile failure and timeout), and an export whose Ghidra project has been saved since is answered with a stale caveat — never silently. " +
       "stackmap does not run Ghidra: the export is written by ghidra_scripts/StackmapExport.java, run by whoever owns the project.",
     inputSchema: {
@@ -274,7 +275,8 @@ const TOOLS = [
         name: { type: "string", description: "Function name. An exact match ranks first, then names containing it (Ghidra names carry namespaces and templates)." },
         address: { type: "string", description: "Entry address, or any address inside the body, as hex (0x401080). Pass this or 'name', not both." },
         limit: { type: "number", description: "Max functions per project (default 5; each carries its pseudocode)." },
-        disassembly: { type: "number", description: "Instructions of the body to include, from the entry (default 0 = none)." },
+        disassembly: { type: "number", description: "Instructions of the body to include, from the entry, each with its comments (default 0 = none)." },
+        related_comments: { type: "boolean", description: "Also return the comments (repeatable ones included) at the data and functions this function references, each with its address and kind (default false)." },
       },
       additionalProperties: false,
     },
@@ -283,6 +285,7 @@ const TOOLS = [
     name: "stackmap_get_type",
     description:
       "A type's memory layout from a Ghidra project's export: size, alignment, packing, and fields with their offsets, sizes, and bitfield positions. Nested by-value members carry their own layout. " +
+      "An enum returns its `values` (name, value as a decimal string, comment), and a typedef its `base_type` with that type's layout. " +
       "An anonymous member has no name, is marked `anonymous`, and holds its members in `layout` at offsets relative to the containing type. " +
       "A program with no imported debug info (no PDB or DWARF) says so rather than returning an empty layout.",
     inputSchema: {
@@ -293,6 +296,27 @@ const TOOLS = [
         path: { type: "string", description: "Full type path as the export records it, e.g. /program.pdb/Header." },
         limit: { type: "number", description: "Max types per project (default 5)." },
         depth: { type: "number", description: "How many levels of nested by-value members to expand (default 1)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "stackmap_get_data",
+    description:
+      "A data label or global from a Ghidra project's export: its type, size, value, comments, and references. " +
+      "The value is Ghidra's own rendering (numbers, strings, pointers as the labels they point at; a struct or array as its components), cut at max_bytes of UTF-8, and `value_cut` gives the full size whenever it is cut. " +
+      "`references.to` and `references.from` are every reference in the export to or from the item, data to data included: Ghidra's references, and pointer words from stackmap's string-pointer scan (`via` says which). " +
+      "A label on bytes Ghidra hasn't typed has type null and no size or value; `inside` names the defined item that contains it, if any. " +
+      "A name or address that matches nothing says what the data section leaves out (labels on code, external symbols, unlabeled data).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...SCOPE_ARG,
+        name: { type: "string", description: "Label or global name, with its namespace if it has one. An exact match ranks first, then names containing it. Pass this or 'address', not both." },
+        address: { type: "string", description: "The label's address, or any address inside a typed data item, as hex (0x403000)." },
+        max_bytes: { type: "number", description: "Most bytes of the value's rendering to return (default 256)." },
+        related_comments: { type: "boolean", description: "Also return the comments at what this data references and what references it, each with its address and kind (default false)." },
+        limit: { type: "number", description: "Max data items per project (default 5)." },
       },
       additionalProperties: false,
     },
@@ -624,8 +648,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const [name, address] = oneOf(tool, "name", "address");
       const limit = countArg(tool, "limit", args.limit, 5, 1);
       const disassembly = countArg(tool, "disassembly", args.disassembly, 0, 0);
+      const relatedComments = booleanArg(tool, "related_comments", args.related_comments, false);
       const results = await acrossScopeAsync(config, scope, (adapter, idx) =>
-        requireCapability(adapter, "functions", idx.name, tool).getFunction({ name, address, limit, context: disassembly }));
+        requireCapability(adapter, "functions", idx.name, tool).getFunction({ name, address, limit, context: disassembly, relatedComments }));
       return text({ scope: scope.map((s) => s.name), caveats, results });
     }
 
@@ -636,6 +661,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const depth = countArg(tool, "depth", args.depth, 1, 0);
       const results = await acrossScopeAsync(config, scope, (adapter, idx) =>
         requireCapability(adapter, "types", idx.name, tool).getType({ name, path, limit, depth }));
+      return text({ scope: scope.map((s) => s.name), caveats, results });
+    }
+
+    if (req.params.name === "stackmap_get_data") {
+      const tool = "stackmap_get_data";
+      const [name, address] = oneOf(tool, "name", "address");
+      const limit = countArg(tool, "limit", args.limit, 5, 1);
+      const maxBytes = countArg(tool, "max_bytes", args.max_bytes, 256, 1);
+      const relatedComments = booleanArg(tool, "related_comments", args.related_comments, false);
+      const results = await acrossScopeAsync(config, scope, (adapter, idx) =>
+        requireCapability(adapter, "data", idx.name, tool).getData({ name, address, limit, maxBytes, relatedComments }));
       return text({ scope: scope.map((s) => s.name), caveats, results });
     }
 

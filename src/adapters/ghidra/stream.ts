@@ -14,6 +14,11 @@ export interface ExportHandlers {
   value(key: string, value: unknown): void;
   /** One element of a top-level array, in file order. */
   element(key: string, index: number, value: unknown): void;
+  /**
+   * A top-level array opening, before any of its elements: an empty array has no elements, so this is
+   * how a reader tells an empty section from a missing one.
+   */
+  section?(key: string): void;
 }
 
 export async function readExport(path: string, handlers: ExportHandlers): Promise<void> {
@@ -92,6 +97,7 @@ class ExportScanner {
           if (c === "[") {
             this.pos++;
             this.index = 0;
+            this.handlers.section?.(this.key);
             this.state = "element";
             break;
           }

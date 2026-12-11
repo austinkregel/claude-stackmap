@@ -753,6 +753,6 @@ export const laravelFactory: AdapterFactory = {
     // Laravel answers symbol resolution and literal search; functions and type layouts belong to a
     // compiled program, and a tool that needs one fails naming this adapter rather than returning nothing.
     // The Laravel adapter reads files per call and holds nothing open, so there is nothing to release.
-    return { id: adapter.id, stats: () => adapter.stats(), resolve: adapter, functions: null, types: null, xref: { findRefs: (q) => adapter.findRefs(q) }, close: () => {} };
+    return { id: adapter.id, stats: () => adapter.stats(), resolve: adapter, functions: null, types: null, xref: { findRefs: (q) => adapter.findRefs(q) }, data: null, close: () => {} };
   },
 };
