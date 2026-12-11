@@ -3,6 +3,10 @@
  * PostToolUse hook: catch fetches that returned a success status with the wrong content (a login
  * wall or a bot check), by inspecting the body. Exit 2 warns Claude after the tool already ran.
  *
+ * Only markers trigger it. A short body is not one: a WebFetch result is a model's answer to a
+ * prompt, and a short answer is normal. hooks.json limits it to WebFetch and MCP fetch tools, since
+ * other tools that read (memory, files, documents) don't return web pages.
+ *
  * Fails open, visibly: a parse failure never breaks a tool result, but it is reported.
  */
 import { readPayload, reportError, warnAfterTool } from "./hook-lib.mjs";
@@ -13,7 +17,6 @@ const MARKERS = [
   /access denied/i, /403 forbidden/i, /are you a robot/i, /verify you are human/i,
   /subscribe to (?:read|continue)/i, /this content is not available/i,
 ];
-const MIN_CHARS = 200;
 
 function textOf(resp) {
   if (typeof resp === "string") return resp;
@@ -32,16 +35,12 @@ async function main() {
   const url = input?.tool_input?.url ?? input?.tool_input?.prompt ?? "(unknown)";
 
   const hits = MARKERS.filter((re) => re.test(body)).map((re) => re.source);
-  const tooShort = body.trim().length < MIN_CHARS;
-  if (hits.length === 0 && !tooShort) return;
-
-  const reasons = [];
-  if (hits.length) reasons.push(`content matches login-wall/blocked markers (${hits.slice(0, 2).join(", ")})`);
-  if (tooShort) reasons.push(`body is only ${body.trim().length} chars`);
+  if (hits.length === 0) return;
 
   warnAfterTool(
-    `Fetch returned a successful status but suspicious content for ${url}: ${reasons.join("; ")}. ` +
-      `Do NOT state conclusions from this response. Re-fetch with authentication, use an MCP connector for this service, or ask for the content directly.`,
+    `The fetch of ${url} succeeded, but its content matches login-wall or bot-check markers (${hits.slice(0, 2).join(", ")}), ` +
+      `so it may not be the page asked for. Check that before drawing conclusions from it: re-fetch with authentication, ` +
+      `use an MCP connector for the service, or ask the user for the content.`,
   );
 }
 
