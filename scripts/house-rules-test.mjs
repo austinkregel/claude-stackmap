@@ -65,8 +65,8 @@ try {
     check("stays under Claude Code's 10,000-character limit", (r.context?.length ?? Infinity) <= 10000, `${r.context?.length} chars`);
     const askStart = r.context?.indexOf("## Ask") ?? -1;
     const ask = askStart < 0 ? "" : r.context.slice(askStart, r.context.indexOf("\n## ", askStart + 1));
-    check("the ask section tells the agent to record a broken task or environment as a problem-report@1 note",
-      /- When the task or environment is broken \(a missing file, a credential that fails, a tool that fails\n\s+without an error\), say so in your final message; when the stackmap note tools are available, also\n\s+record it with `note_write` using schema `problem-report@1` \(`kind`, `blocking`\)\./.test(ask), ask);
+    check("the ask section tells the agent to record a broken task or environment as a problem_report@1 note",
+      /- When the task or environment is broken \(a missing file, a credential that fails, a tool that fails\n\s+without an error\), say so in your final message; when the stackmap note tools are available, also\n\s+record it with `note_write` using schema `problem_report@1` \(`kind`, `blocking`\)\./.test(ask), ask);
   }
   {
     const r = inject("SubagentStart");
