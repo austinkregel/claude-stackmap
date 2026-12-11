@@ -280,7 +280,7 @@ try {
 
     console.log("\n-- typed notes --");
     r = await call("note_schemas");
-    check("note_schemas lists the three shipped schemas with their JSON Schema", r.body?.schemas?.map((s) => s.name).join() === "struct_field_list,offset_table,algorithm_params" && r.body.schemas.every((s) => s.jsonSchema?.type === "object"), r.show);
+    check("note_schemas lists the four shipped schemas with their JSON Schema", r.body?.schemas?.map((s) => s.name).join() === "struct_field_list,offset_table,algorithm_params,problem-report" && r.body.schemas.every((s) => s.jsonSchema?.type === "object"), r.show);
     const layout = { name: "Header", size: 8, align: 4, fields: [{ name: "magic", offset: 0, size: 4, type: "u32" }, { name: "flags", offset: 4, size: 4, type: "uint32_t" }] };
     r = await call("note_write", { title: "Header layout", body: "The save header.", schema: "struct_field_list", data: layout, repo: "fixture", verified_on: "2026-09-14" });
     check("note_write stores a typed record beside the note", r.body?.written === "header-layout" && r.body?.schema === "struct_field_list" && r.body?.schemaVersion === 2 && JSON.parse(readFileSync(r.body.dataPath, "utf8")).data.fields.length === 2, r.show);
@@ -298,6 +298,13 @@ try {
     check("note_query rejects a parameter the schema doesn't have", r.isError && /no field "typo"/.test(r.text), r.show);
     r = await call("note_query", { schema: "struct_field_list", limit: "all" });
     check("note_query rejects a non-numeric limit", r.isError && /'limit' must be a number/.test(r.text), r.show);
+    r = await call("note_write", { title: "Deploy key rejected", body: "The staging deploy key was refused with a permission error; the deploy did not run.", schema: "problem-report", data: { kind: "bad-credential", blocking: true } });
+    check("note_write stores a problem report under problem-report@1", r.body?.written === "deploy-key-rejected" && r.body?.schema === "problem-report" && r.body?.schemaVersion === 1, r.show);
+    await call("note_write", { title: "Formatter exits 0 without output", body: "The formatter printed nothing and changed nothing; formatted by hand.", schema: "problem-report", data: { kind: "tool-failed-silently", blocking: false } });
+    r = await call("note_query", { schema: "problem-report", filter: { operator: "and", conditions: [{ parameter: "blocking", comparator: "EQUAL", value: true }] } });
+    check("note_query on blocking: true returns only the report that stopped the work", r.body?.matched === 1 && r.body.records[0].id === "deploy-key-rejected" && JSON.stringify(r.body.records[0].data) === JSON.stringify({ kind: "bad-credential", blocking: true }) && r.body.invalid?.length === 0, r.show);
+    r = await call("note_write", { title: "Bad report", body: "x", schema: "problem-report", data: { kind: "network", blocking: true } });
+    check("a problem report with an unknown kind is an error", r.isError && /does not validate against problem-report@1/.test(r.text) && /- kind: /.test(r.text), r.show);
     r = await call("note_write", { id: "../outside", title: "x", body: "y" });
     check("a note id that leaves the notes directory is an error", r.isError && /is not allowed/.test(r.text), r.show);
 
