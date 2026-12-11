@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
  * Note-store suite: supersession, retraction weighting, provenance drift, stamps across a project's
- * roots, the note file format, typed notes and their data files, note_query filters, and the data
+ * roots, the note file format, migration of older formats, typed notes and their data files, note_query filters, and the data
  * tokenizer.
  */
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, appendFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, appendFileSync, readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const { NoteStore } = await import(pathToFileURL(join(root, "dist/notes/store.js")).href);
@@ -66,6 +67,136 @@ const LAYOUT = {
 };
 const OFFSETS = { subject: "save slot", base: "slot start", entries: [{ name: "money", offset: "0x1A0", size: 4 }, { name: "ammo", offset: "0x9" }] };
 const CRC = { algorithm: "CRC-32/ISO-HDLC", variant: "reflected", site: "0x00401000", params: [{ name: "poly", value: 3988292384 }, { name: "refin", value: true }, { name: "xorout", value: "0xFFFFFFFF" }, { name: "init", value: null }] };
+
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * Notes in formats 1 and 2 become format 3 the first time they are read. The original is replaced only by
+ * a copy verified to hold the same note; anything else leaves it alone and is reported.
+ */
+function migration() {
+  const migrationDir = join(dir, "migration");
+  mkdirSync(migrationDir);
+  const at = (name) => join(migrationDir, name);
+  const noProject = () => ({ roots: null, reason: "no project in this test" });
+  const frontmatterOf = (format, fields, files, typed = "") => {
+    const order = ["id", "title", "status", "created", "verified_on", "repo", "tags", "supersedes", "superseded_by"];
+    return `---\n${format === 2 ? "format: 2\n" : ""}${order.map((k) => `${k}: ${fields[k]}`).join("\n")}\n${typed}files:\n${files}---\n`;
+  };
+  const files = '  - path: "a b.php"\n    sha256: "0011223344556677"\n    at: "2026-01-02T03:04:05.678Z"\n  - path: "C.php"\n    root: "~/pkg"\n    sha256: "missing"\n    at: "2026-02-03T04:05:06Z"\n';
+  const stamps = [{ path: "a b.php", sha256: "0011223344556677", at: "2026-01-02T03:04:05.678Z" }, { path: "C.php", root: "~/pkg", sha256: "missing", at: "2026-02-03T04:05:06Z" }];
+  // Text that a trim, a newline conversion, or a second parse of the frontmatter would alter.
+  const body = "\tIndented — first line.  \r\n\n---\nfunctions:\nformat: 2\n\n```\ncode\n```\n\n";
+  const fields = (id, quote) => ({
+    id: quote(id), title: quote('He said "hi", \\ left'), status: quote("superseded"), created: quote("2025-12-31T23:59:59.999Z"), verified_on: quote("2026-01-01"),
+    repo: quote("fuel"), tags: `[${quote("a,b")}, ${quote('c"d')}]`, supersedes: `[${quote("older")}]`, superseded_by: `[${quote("newer")}, ${quote("newest")}]`,
+  });
+  const expected = (id) => ({
+    id, title: 'He said "hi", \\ left', status: "superseded", created: "2025-12-31T23:59:59.999Z", verifiedOn: "2026-01-01", tags: ["a,b", 'c"d'], repo: "fuel",
+    supersedes: ["older"], supersededBy: ["newer", "newest"], files: stamps, functions: [], body, record: null,
+  });
+  const legacyQuote = (s) => `"${s.replace(/"/g, '\\"')}"`;
+  const one = `${frontmatterOf(1, { ...fields("one", legacyQuote), status: "superseded" }, files)}\n${body}\n`;
+  const two = `${frontmatterOf(2, fields("two", JSON.stringify), files)}\n${body}\n`;
+  const dataText = `${JSON.stringify({ schema: "algorithm_params", version: 1, data: CRC })}\n\n`;
+  const typed = `${frontmatterOf(2, fields("typed", JSON.stringify), files, `schema: "algorithm_params"\nschema_version: 1\ndata_sha256: "${digest(dataText)}"\n`)}\n${body}\n`;
+  // Not UTF-8: decoding it replaces the stray byte, so a rewrite would lose it.
+  const latin = Buffer.concat([Buffer.from(frontmatterOf(2, { ...fields("latin", JSON.stringify), title: '"Latin"' }, "")), Buffer.from("\ncaf"), Buffer.from([0xe9]), Buffer.from("\n")]);
+  const broken = frontmatterOf(2, fields("broken", JSON.stringify), "").replace('"superseded"', '"maybe"');
+  writeFileSync(at("one.md"), one);
+  writeFileSync(at("two.md"), two);
+  writeFileSync(at("typed.md"), typed);
+  writeFileSync(at("typed.json"), dataText);
+  writeFileSync(at("latin.md"), latin);
+  writeFileSync(at("broken.md"), broken);
+  const dataStat = statSync(at("typed.json")).mtimeMs;
+  const isFormat3 = (name) => readFileSync(at(name), "utf8").startsWith("---\nformat: 3\n");
+
+  console.log("\n-- migration to format 3 --");
+  const store = new NoteStore(migrationDir);
+  check("opening a store rewrites nothing until a note is read", readFileSync(at("one.md"), "utf8") === one && readFileSync(at("two.md"), "utf8") === two);
+  const notes = store.list();
+  const byId = (id) => notes.find((n) => n.id === id);
+  for (const id of ["one", "two"]) {
+    check(`a format ${id === "one" ? 1 : 2} note is served with every field, stamp, and body byte`, isDeepStrictEqual(byId(id), expected(id)), JSON.stringify(byId(id)));
+    check("…and its file is now format 3", isFormat3(`${id}.md`), readFileSync(at(`${id}.md`), "utf8"));
+    check("…which reads back as the same note", isDeepStrictEqual(new NoteStore(migrationDir).get(id), expected(id)), JSON.stringify(store.get(id)));
+  }
+  check("a typed note is migrated with its record", isFormat3("typed.md") && isDeepStrictEqual(byId("typed"), { ...expected("typed"), record: { schema: "algorithm_params", version: 1, data: CRC } }), JSON.stringify(byId("typed")));
+  check("…its data file untouched and still matching data_sha256", readFileSync(at("typed.json"), "utf8") === dataText && statSync(at("typed.json")).mtimeMs === dataStat && readFileSync(at("typed.md"), "utf8").includes(`data_sha256: "${digest(dataText)}"`));
+  const failed = (s) => JSON.stringify(s.notMigrated());
+  check("a note whose bytes would change is left as it was and reported", readFileSync(at("latin.md")).equals(latin) && store.notMigrated().length === 1 && store.notMigrated()[0].file === "latin.md" && /not valid UTF-8/.test(store.notMigrated()[0].error), failed(store));
+  check("…and is still served", byId("latin")?.title === "Latin");
+  check("a malformed old note is reported as malformed and not rewritten", readFileSync(at("broken.md"), "utf8") === broken && store.malformed().some((m) => m.file === "broken.md"), JSON.stringify(store.malformed()));
+  check("no temporary files are left behind", readdirSync(migrationDir).every((f) => /\.(md|json)$/.test(f)), readdirSync(migrationDir).join());
+
+  rescan(store);
+  const again = store.list();
+  check("a migrated note is cached as it was migrated, so the next scan doesn't parse it again", ["one", "two", "typed"].every((id) => again.find((n) => n.id === id) === byId(id)));
+  check("…and a failed migration is still reported from the cache", store.notMigrated().length === 1, failed(store));
+  writeFileSync(at("one.md"), readFileSync(at("one.md"), "utf8").replace('repo: "fuel"', 'repo: "other project"'));
+  rescan(store);
+  const edited = store.list().find((n) => n.id === "one");
+  check("a migrated note edited afterwards is read again, as a new note", edited.repo === "other project" && edited !== byId("one"), JSON.stringify(edited));
+  check("note_search serves migrated notes, and lists the ones not migrated", noteSearch(store, { query: "indented" }, noProject).results.length >= 2 && noteSearch(store, { query: "indented" }, noProject).notMigrated.length === 1);
+  check("note_query lists them too", noteQuery(store, { schema: "algorithm_params" }, noProject).notMigrated.length === 1);
+  check("note_get reports it on the note itself", noteGet(store, { id: "latin" }, noProject).notMigrated.length === 1 && noteGet(store, { id: "two" }, noProject).notMigrated.length === 0);
+  let t = throws(() => noteWrite(store, { id: "latin", title: "Latin", body: "x" }, noProject), /note "latin" can't be updated: .*could not be migrated \(the file is not valid UTF-8/);
+  check("a note that couldn't be migrated isn't overwritten by an update", t.ok && readFileSync(at("latin.md")).equals(latin), t.detail);
+  t = throws(() => noteSupersede(store, { old_id: "latin", new_id: "two" }), /note "latin" can't be updated/);
+  check("…or by a supersession", t.ok && readFileSync(at("latin.md")).equals(latin), t.detail);
+  store.close();
+
+  // The verification itself failing: the copy is made, found wrong, and thrown away.
+  writeFileSync(at("two.md"), two);
+  const refusing = new NoteStore(migrationDir);
+  refusing.migrationProblem = () => "simulated: the copy differs";
+  check("a note whose copy fails verification is still served", refusing.list().some((n) => n.id === "two" && isDeepStrictEqual(n, expected("two"))));
+  check("…its original file untouched, and reported with the reason", readFileSync(at("two.md"), "utf8") === two && refusing.notMigrated().some((m) => m.file === "two.md" && m.error === "simulated: the copy differs"), failed(refusing));
+  check("…with no temporary file left", readdirSync(migrationDir).every((f) => /\.(md|json)$/.test(f)), readdirSync(migrationDir).join());
+  refusing.close();
+  // The real verification catches a copy that lost something.
+  const lossy = new NoteStore(migrationDir);
+  const real = lossy.migrationProblem.bind(lossy);
+  lossy.migrationProblem = (name, original, parsed, written) => real(name, original, parsed, Buffer.from(written.toString("utf8").replace("05.678Z", "05.679Z")));
+  lossy.list();
+  check("a copy with one stamp's time off by a millisecond fails verification", readFileSync(at("two.md"), "utf8") === two && lossy.notMigrated().some((m) => m.file === "two.md" && /differs from the original/.test(m.error)), failed(lossy));
+  lossy.close();
+  // Another session writes the note after this one read it and before it replaces it.
+  const racing = new NoteStore(migrationDir);
+  const newer = two.replace("format: 2", "format: 3").replace(files, `${files}functions:\n`).replace('"2026-01-01"', '"2026-05-05"');
+  const check3 = racing.migrationProblem.bind(racing);
+  racing.migrationProblem = (...args) => {
+    writeFileSync(at("two.md"), newer);
+    return check3(...args);
+  };
+  check("a note another session wrote meanwhile keeps that session's version", racing.get("two").verifiedOn === "2026-05-05" && readFileSync(at("two.md"), "utf8") === newer, JSON.stringify(racing.get("two")));
+  racing.close();
+
+  console.log("\n-- format 3 --");
+  const fn = { program: "/game.exe", function: 'ns::load<"x">', entry: "0x401000", source: "USER_DEFINED", hash: "ab".repeat(32), at: "2026-03-04T05:06:07.008Z" };
+  const full = { ...expected("full"), files: stamps, functions: [fn, { ...fn, root: "~/dlc", program: "/dlc.dll", source: "DEFAULT" }] };
+  const writer = new NoteStore(migrationDir);
+  writer.write(full);
+  check("a note with file and function stamps round-trips exactly", isDeepStrictEqual(writer.get("full"), full), JSON.stringify(writer.get("full")));
+  const text = readFileSync(writer.pathFor("full"), "utf8");
+  const reject = (label, changed, pattern) => {
+    writeFileSync(writer.pathFor("full"), changed);
+    t = throws(() => writer.get("full"), pattern);
+    check(`format 3 rejects ${label}`, t.ok && changed !== text, t.detail);
+  };
+  reject("a note without functions:", text.replace(/functions:\n( .*\n)+---/, "---"), /frontmatter has no "functions"/);
+  reject("functions: given twice", text.replace("functions:\n", "functions:\nfunctions:\n"), /frontmatter has "functions" twice/);
+  reject("a function stamp without its hash", text.replace(/ {4}hash: .*\n/, ""), /functions\[0\] has no "hash"/);
+  reject("a function stamp with a key it doesn't have", text.replace('    entry: "0x401000"', '    entry: "0x401000"\n    sha256: "x"'), /unrecognized line under functions: sha256: "x"/);
+  reject("a function stamp's key given twice", text.replace('    entry: "0x401000"', '    entry: "0x401000"\n    entry: "0x401000"'), /functions\[0\] has "entry" twice/);
+  reject("a function stamp's value that isn't a string", text.replace('entry: "0x401000"', "entry: 4198400"), /functions\[0\]\.entry must be a string/);
+  reject("a file stamp's value that isn't JSON", text.replace('sha256: "missing"', "sha256: missing"), /files\[1\]\.sha256 is not valid JSON/);
+  reject("a format this stackmap doesn't know", text.replace("format: 3", "format: 4"), /note format 4 is not one this stackmap reads/);
+  reject("functions: in format 2, which never had them", text.replace("format: 3", "format: 2"), /unknown frontmatter key "functions"/);
+  check("…and a rejected note's file is not rewritten", readFileSync(writer.pathFor("full"), "utf8") === text.replace("format: 3", "format: 2"));
+  writer.close();
+}
 
 async function typedNotes() {
   const typedDir = join(dir, "typed");
@@ -372,7 +503,7 @@ try {
     `---\nid: "legacy"\ntitle: "Written before roots existed"\nstatus: current\ncreated: "2026-01-01T00:00:00Z"\nverified_on: null\nrepo: "fuel"\ntags: []\nsupersedes: []\nsuperseded_by: []\nfiles:\n  - path: "Contract.php"\n    sha256: "0000000000000000"\n    at: "2026-01-01T00:00:00Z"\n---\n\nOld note.\n`);
   const legacy = noteGet(store, { id: "legacy" }, rootsFor);
   check("an older stamp with no root resolves against the main root", legacy.drift[0].state === "changed" && legacy.drift[0].root === undefined, JSON.stringify(legacy.drift));
-  check("a note in the older format is read as it is", legacy.found && legacy.title === "Written before roots existed" && legacy.record === null, JSON.stringify(legacy));
+  check("a note in the oldest format is served as it was", legacy.found && legacy.title === "Written before roots existed" && legacy.record === null, JSON.stringify(legacy));
 
   const aliasNote = store.list().find((x) => x.title === "Contract lives in the package");
   projects = { fuel: [mainRoot(repo)], other: [mainRoot(other)] };
@@ -474,9 +605,9 @@ try {
   stored = store.get(n.written);
   check("a title with quotes, commas, and backslashes round-trips exactly", stored.title === 'He said "hi", then \\left', JSON.stringify(stored.title));
   check("tags with commas, quotes, and newlines round-trip exactly", JSON.stringify(stored.tags) === JSON.stringify(["a,b", 'c"d', "line\nbreak"]), JSON.stringify(stored.tags));
-  check("new notes are written in format 2", readFileSync(join(dir, "notes", `${n.written}.md`), "utf8").startsWith("---\nformat: 2\n"));
+  check("new notes are written in format 3", readFileSync(join(dir, "notes", `${n.written}.md`), "utf8").startsWith("---\nformat: 3\n"));
   noteWrite(store, { id: "legacy", title: "Written before roots existed", body: "Old note, rewritten." }, rootsFor);
-  check("an older-format note is migrated to format 2 when it is next written", readFileSync(join(dir, "notes", "legacy.md"), "utf8").startsWith("---\nformat: 2\n"));
+  check("a migrated note is updated in format 3", readFileSync(join(dir, "notes", "legacy.md"), "utf8").startsWith("---\nformat: 3\n"));
   check("…keeping its stamps and repo", store.get("legacy").files[0]?.path === "Contract.php" && store.get("legacy").repo === "fuel", JSON.stringify(store.get("legacy")));
 
   const notesDir = join(dir, "notes");
@@ -534,6 +665,7 @@ try {
   check("removing them clears the report", noteSearch(store, { query: "anything" }, rootsFor).malformedFiles.length === 0, JSON.stringify(store.malformed()));
   store.close();
 
+  migration();
   await typedNotes();
 } finally {
   for (const d of [dir, repo, pkg, other]) rmSync(d, { recursive: true, force: true });
