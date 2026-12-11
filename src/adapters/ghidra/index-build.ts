@@ -1,8 +1,8 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { existsSync, renameSync, rmSync, statSync } from "node:fs";
-import { FORMAT_VERSION, ROW_SECTIONS, VALUE_KEYS, type RowSection } from "./format.js";
+import { COMMENT_KINDS, COUNT_KEYS, FORMAT_VERSION, ROW_SECTIONS, VALUE_KEYS, type RowSection } from "./format.js";
 import { readExport } from "./stream.js";
-import { keyOf } from "./address.js";
+import { addressKey, keyOf, parseAddress } from "./address.js";
 
 /**
  * A Ghidra export is JSON (one file per program, written beside its .gpr) and can be hundreds of
@@ -13,7 +13,7 @@ import { keyOf } from "./address.js";
  * Bump INDEX_VERSION whenever the tables change, so an index built by an older stackmap is rebuilt
  * instead of queried with the wrong shape.
  */
-export const INDEX_VERSION = 2;
+export const INDEX_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -32,8 +32,18 @@ CREATE TABLE strings (address TEXT PRIMARY KEY, address_key TEXT NOT NULL, value
 CREATE TABLE pointer_hits (address TEXT NOT NULL, address_key TEXT NOT NULL, target TEXT NOT NULL, width INTEGER NOT NULL);
 CREATE TABLE types (
   path TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
-  zero_length INTEGER NOT NULL, alignment INTEGER, packing_enabled INTEGER, explicit_packing INTEGER,
-  description TEXT, source_archive TEXT
+  zero_length INTEGER, alignment INTEGER, packing_enabled INTEGER, explicit_packing INTEGER,
+  description TEXT, source_archive TEXT, base_type TEXT, base_type_path TEXT
+);
+CREATE TABLE type_enum_values (path TEXT NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, comment TEXT);
+CREATE TABLE comments (address TEXT NOT NULL, address_key TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE data (
+  id INTEGER PRIMARY KEY, address TEXT NOT NULL, address_key TEXT NOT NULL, end_key TEXT, name TEXT NOT NULL,
+  primary_label INTEGER NOT NULL, source TEXT NOT NULL, type TEXT, type_path TEXT, size INTEGER, inside TEXT, value TEXT
+);
+CREATE TABLE data_refs (
+  data_id INTEGER NOT NULL, direction TEXT NOT NULL, from_addr TEXT NOT NULL, from_key TEXT NOT NULL,
+  to_addr TEXT NOT NULL, to_key TEXT NOT NULL, ref_type TEXT NOT NULL
 );
 CREATE TABLE type_fields (
   path TEXT NOT NULL, ordinal INTEGER NOT NULL, name TEXT, offset INTEGER NOT NULL, size INTEGER NOT NULL,
@@ -65,6 +75,11 @@ CREATE INDEX pointer_hits_target ON pointer_hits (target);
 CREATE INDEX pointer_hits_address ON pointer_hits (address);
 CREATE INDEX types_name ON types (name);
 CREATE INDEX type_fields_path ON type_fields (path);
+CREATE INDEX type_enum_values_path ON type_enum_values (path);
+CREATE INDEX comments_key ON comments (address_key);
+CREATE INDEX data_name ON data (name);
+CREATE INDEX data_key ON data (address_key);
+CREATE INDEX data_refs_data ON data_refs (data_id);
 `;
 
 /** Every field is checked as it is read: a shape the export shouldn't have is an error naming the row. */
@@ -103,6 +118,10 @@ interface Inserts {
   pointer: StatementSync;
   type: StatementSync;
   field: StatementSync;
+  enumValue: StatementSync;
+  comment: StatementSync;
+  data: StatementSync;
+  dataRef: StatementSync;
   block: StatementSync;
   meta: StatementSync;
 }
@@ -117,6 +136,7 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
   const db = new DatabaseSync(tmp);
   const rows: Record<string, number> = {};
   const values = new Map<string, unknown>();
+  const present = new Set<string>();
   try {
     db.exec("PRAGMA journal_mode = OFF");
     db.exec(SCHEMA);
@@ -130,8 +150,12 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
       insRef: db.prepare("INSERT INTO instruction_refs VALUES (?,?,?)"),
       string: db.prepare("INSERT INTO strings VALUES (?,?,?,?,?,?)"),
       pointer: db.prepare("INSERT INTO pointer_hits VALUES (?,?,?,?)"),
-      type: db.prepare("INSERT INTO types VALUES (?,?,?,?,?,?,?,?,?,?)"),
+      type: db.prepare("INSERT INTO types VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"),
       field: db.prepare("INSERT INTO type_fields VALUES (?,?,?,?,?,?,?,?,?,?)"),
+      enumValue: db.prepare("INSERT INTO type_enum_values VALUES (?,?,?,?,?)"),
+      comment: db.prepare("INSERT INTO comments VALUES (?,?,?,?)"),
+      data: db.prepare("INSERT INTO data (address, address_key, end_key, name, primary_label, source, type, type_path, size, inside, value) VALUES (?,?,?,?,?,?,?,?,?,?,?)"),
+      dataRef: db.prepare("INSERT INTO data_refs VALUES (?,?,?,?,?,?,?)"),
       block: db.prepare("INSERT INTO memory_blocks VALUES (?,?,?,?,?,?,?,?,?)"),
       meta: db.prepare("INSERT OR REPLACE INTO meta VALUES (?,?)"),
     };
@@ -149,6 +173,10 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
           );
         }
         values.set(key, value);
+        present.add(key);
+      },
+      section: (key) => {
+        present.add(key);
       },
       element: (key, index, value) => {
         if (!(ROW_SECTIONS as readonly string[]).includes(key)) {
@@ -162,6 +190,10 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
     db.exec(INDEXES);
 
     if (!values.has("format_version")) throw new Error(`${exportPath}: no format_version, so it is not a stackmap Ghidra export`);
+    // An empty section and a missing one would otherwise read alike: "no comments" is not "comments unread".
+    const missing = [...VALUE_KEYS, ...ROW_SECTIONS].filter((k) => !present.has(k));
+    if (missing.length) throw new Error(`${exportPath}: missing ${missing.map((k) => `"${k}"`).join(", ")}; every format ${FORMAT_VERSION} export has them`);
+    checkCounts(values.get("counts"), `${exportPath}: counts`);
     for (const [key, value] of values) insert.meta.run(key, JSON.stringify(value));
     insert.meta.run("index_version", String(INDEX_VERSION));
     insert.meta.run("export_path", exportPath);
@@ -248,17 +280,44 @@ function addRow(insert: Inserts, section: RowSection, row: unknown, where: strin
     case "types": {
       const r = obj(row, where);
       const path = str(r.path, `${where}.path`);
-      insert.type.run(
+      const kind = str(r.kind, `${where}.kind`);
+      const common = [
         path,
         str(r.name, `${where}.name`),
-        str(r.kind, `${where}.kind`),
+        kind,
         int(r.size, `${where}.size`),
+      ] as const;
+      if (kind === "enum") {
+        insert.type.run(...common, null, maybeInt(r.alignment, `${where}.alignment`), null, null,
+          maybeStr(r.description, `${where}.description`), maybeStr(r.source_archive, `${where}.source_archive`), null, null);
+        let ordinal = 0;
+        for (const value of arr(r.values, `${where}.values`)) {
+          const v = obj(value, `${where}.values[]`);
+          const text = str(v.value, `${where}.values[].value`);
+          if (!/^-?\d+$/.test(text)) throw new Error(`${where}.values[].value: expected a decimal integer as a string, got ${JSON.stringify(text)}`);
+          insert.enumValue.run(path, ordinal++, str(v.name, `${where}.values[].name`), text, maybeStr(v.comment, `${where}.values[].comment`));
+        }
+        return;
+      }
+      if (kind === "typedef") {
+        insert.type.run(...common, null, maybeInt(r.alignment, `${where}.alignment`), null, null,
+          maybeStr(r.description, `${where}.description`), maybeStr(r.source_archive, `${where}.source_archive`),
+          maybeStr(r.base_type, `${where}.base_type`), maybeStr(r.base_type_path, `${where}.base_type_path`));
+        return;
+      }
+      if (kind !== "struct" && kind !== "union" && kind !== "composite") {
+        throw new Error(`${where}.kind: expected struct, union, composite, enum or typedef, got ${JSON.stringify(kind)}`);
+      }
+      insert.type.run(
+        ...common,
         bool(r.zero_length, `${where}.zero_length`),
         maybeInt(r.alignment, `${where}.alignment`),
         bool(r.packing_enabled, `${where}.packing_enabled`),
         maybeInt(r.explicit_packing, `${where}.explicit_packing`),
         maybeStr(r.description, `${where}.description`),
         maybeStr(r.source_archive, `${where}.source_archive`),
+        null,
+        null,
       );
       let ordinal = 0;
       for (const field of arr(r.fields, `${where}.fields`)) {
@@ -278,6 +337,54 @@ function addRow(insert: Inserts, section: RowSection, row: unknown, where: strin
       }
       return;
     }
+    case "comments": {
+      const r = obj(row, where);
+      const address = str(r.address, `${where}.address`);
+      const kind = str(r.kind, `${where}.kind`);
+      if (!(COMMENT_KINDS as readonly string[]).includes(kind)) {
+        throw new Error(`${where}.kind: expected one of ${COMMENT_KINDS.join(", ")}, got ${JSON.stringify(kind)}`);
+      }
+      insert.comment.run(address, keyOf(address, `${where}.address`), kind, str(r.text, `${where}.text`));
+      return;
+    }
+    case "data": {
+      const r = obj(row, where);
+      const address = str(r.address, `${where}.address`);
+      const at = parseAddress(address, `${where}.address`);
+      const type = maybeStr(r.type, `${where}.type`);
+      const size = maybeInt(r.size, `${where}.size`);
+      const value = maybeStr(r.value, `${where}.value`);
+      const typePath = maybeStr(r.type_path, `${where}.type_path`);
+      // A label on untyped bytes has no type, so no size or value either; a typed one has a size.
+      if (type === null && (size !== null || value !== null || typePath !== null)) {
+        throw new Error(`${where}: a label with no type must have no type_path, size or value`);
+      }
+      if (type !== null && size === null) throw new Error(`${where}.size: a typed data item needs a size`);
+      const end = size === null ? null : addressKey(at.space, at.offset + BigInt(Math.max(size, 1) - 1));
+      const id = insert.data.run(
+        address,
+        at.key,
+        end,
+        str(r.name, `${where}.name`),
+        bool(r.primary, `${where}.primary`),
+        str(r.source, `${where}.source`),
+        type,
+        typePath,
+        size,
+        maybeStr(r.inside, `${where}.inside`),
+        value,
+      ).lastInsertRowid;
+      for (const direction of ["to", "from"] as const) {
+        const field = `refs_${direction}`;
+        for (const ref of arr(r[field], `${where}.${field}`)) {
+          const [from, to, refType] = arr(ref, `${where}.${field}[]`);
+          const fromText = str(from, `${where}.${field}[][0]`);
+          const toText = str(to, `${where}.${field}[][1]`);
+          insert.dataRef.run(id, direction, fromText, keyOf(fromText, `${where}.${field}[][0]`), toText, keyOf(toText, `${where}.${field}[][1]`), str(refType, `${where}.${field}[][2]`));
+        }
+      }
+      return;
+    }
     case "memory_blocks": {
       const r = obj(row, where);
       insert.block.run(
@@ -294,4 +401,13 @@ function addRow(insert: Inserts, section: RowSection, row: unknown, where: strin
       return;
     }
   }
+}
+
+/** The counts object: exactly the keys the script writes, each a whole number. */
+function checkCounts(value: unknown, where: string): void {
+  const counts = obj(value, where);
+  for (const key of Object.keys(counts)) {
+    if (!(COUNT_KEYS as readonly string[]).includes(key)) throw new Error(`${where}: unknown key "${key}"; this stackmap reads format ${FORMAT_VERSION}`);
+  }
+  for (const key of COUNT_KEYS) int(counts[key], `${where}.${key}`);
 }
