@@ -84,6 +84,7 @@ write(pkg, "src/Providers/LedgerProvider.php", "<?php\nnamespace Pkg\\Providers;
 // A second project.
 write(otherRepo, "composer.json", LARAVEL({ "Other\\": "app/" }));
 write(otherRepo, "app/Providers/OtherProvider.php", "<?php\nnamespace Other\\Providers;\nclass OtherProvider { public function register(): void { $this->app->bind(\\Other\\A::class, \\Other\\B::class); $this->app->extend(\\Other\\A::class, fn ($a) => $a); } }\n");
+write(otherRepo, "app/Http/UserController.php", "<?php\nnamespace Other\\Http;\nclass UserController { public function show(#[\\Illuminate\\Container\\Attributes\\CurrentUser] \\Other\\User $user) {} }\n");
 
 // A Ghidra project as the adapter reads one: a .gpr, the program database its staleness check reads,
 // and one export written by hand (stackmap never runs Ghidra, so a fixture is just JSON).
@@ -221,6 +222,8 @@ try {
         r.body.results[0].implementedBy[0].lifetime === "bind" && Array.isArray(r.body.results[0].tags), r.show);
     r = await call("stackmap_bindings", { scope: ["other"], kind: "extension" });
     check("kind=extension returns extension edges only", r.body?.total === 1 && r.body?.edges?.[0]?.kind === "extension" && r.body.edges[0].abstract === "Other\\A", r.show);
+    check("the table's caveats carry each project's count of attributes read but not made edges, without sites",
+      r.body?.caveats?.some((c) => c.startsWith("other: 1 contextual attribute(s)") && c.includes("methodParameterAttributes") && !c.includes("UserController.php")), JSON.stringify(r.body?.caveats));
 
     console.log("\n-- rejected calls --");
     r = await call("stackmap_bindings", { kind: "nonsense" });
