@@ -76,6 +76,7 @@ async function typedNotes() {
   console.log("\n-- typed notes: storage --");
   const w = noteWrite(store, { id: "header", title: "Header layout", body: "The save header.", schema: "struct_field_list", data: LAYOUT }, noProject);
   check("a typed write names its data file, schema, and version", w.dataPath === join(typedDir, "header.json") && w.schema === "struct_field_list" && w.schemaVersion === 2, JSON.stringify(w));
+  check("a typed write names the note file it wrote", w.path === join(typedDir, "header.md"), JSON.stringify(w));
   const dataBytes = readFileSync(join(typedDir, "header.json"));
   const onDisk = JSON.parse(dataBytes.toString("utf8"));
   check("the data file holds {schema, version, data}", onDisk.schema === "struct_field_list" && onDisk.version === 2 && JSON.stringify(onDisk.data) === JSON.stringify(LAYOUT), JSON.stringify(onDisk));
