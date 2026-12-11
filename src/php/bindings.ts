@@ -117,13 +117,18 @@ export interface AttributeArg {
 export type TypeKind = "class" | "interface" | "trait" | "enum" | "anonymous class";
 
 /**
- * A constructor parameter that carries at least one attribute. Whether an attribute is contextual can
- * need a class declared in another file or root, so the adapter classifies them.
+ * A function parameter that carries at least one attribute: a constructor's, a method's, a function's,
+ * or a closure's. Whether an attribute is contextual can need a class declared in another file or root,
+ * so the adapter classifies them.
  */
-export interface ConstructorParam {
-  /** The class the constructor belongs to; null for an anonymous class. */
+export interface AttributedParam {
+  /** What the parameter belongs to. Only a constructor's attributes become edges. */
+  fn: "constructor" | "method" | "function" | "closure";
+  /** The type whose body holds the function; null for an anonymous class or outside any type. */
   owner: string | null;
   ownerKind: TypeKind | null;
+  /** The innermost named type containing the parameter, for scoping caveats to a class; null outside any. */
+  scope: string | null;
   name: string;
   /** The declared type as written, "" when untyped. */
   typeText: string;
@@ -152,7 +157,7 @@ export interface ExtractResult {
   extensions: ExtensionSite[];
   tags: TagCall[];
   properties: PropertyBindings[];
-  params: ConstructorParam[];
+  params: AttributedParam[];
 }
 
 const BIND_RE = /(?<![A-Za-z0-9_$])(bind|bindIf|singleton|singletonIf|scoped|scopedIf|instance)\s*\(/g;
@@ -504,7 +509,7 @@ export function extractBindings(source: string, relFile: string): ExtractResult 
   const bodies = typeBodies(mask, table);
   bindings.push(...attributeBindings(source, mask, table, lineAt, relFile));
   const properties = providerProperties(source, mask, table, bodies, lineAt, relFile);
-  const params = constructorParams(source, mask, table, bodies, lineAt, relFile);
+  const params = attributedParams(source, mask, table, bodies, lineAt, relFile);
 
   return { bindings, contextual, skipped, extensions, tags, properties, params };
 }
@@ -809,6 +814,11 @@ function providerProperties(
         entries.push({ method, abstract: key!.value!, abstractKind: "class", concrete: value.value, concreteKind: "class", lifetime, file: relFile, line });
         continue;
       }
+      // Application::register gives a $singletons list entry its value as the key, so it binds to itself.
+      if (!arrow && property === "singletons" && CLASS_CONST_RE.test(text)) {
+        entries.push({ method, abstract: value.value!, abstractKind: "class", concrete: value.value, concreteKind: "self", lifetime, file: relFile, line });
+        continue;
+      }
       // Not a literal `Abstract::class => Concrete::class` pair: reported with its source text.
       entries.push({
         method,
@@ -817,7 +827,9 @@ function providerProperties(
         concrete: arrow && value.kind === "class" ? value.value : null,
         concreteKind: !arrow ? "unknown" : value.kind === "string" ? "unknown" : (value.kind as ConcreteKind),
         lifetime,
-        note: `the ${property} entry is not a literal Abstract::class => Concrete::class pair: ${expr(text)}`,
+        note: !arrow && property === "bindings" && CLASS_CONST_RE.test(text)
+          ? `a $bindings list entry is bound under its integer key, not as itself (Application::register calls bind($key, $value) as written): ${expr(text)}`
+          : `the ${property} entry is not a literal Abstract::class => Concrete::class pair: ${expr(text)}`,
         file: relFile,
         line,
       });
@@ -829,7 +841,8 @@ function providerProperties(
 
 const BUILTIN_TYPES = new Set(["int", "float", "string", "bool", "array", "iterable", "callable", "object", "mixed", "void", "null", "false", "true", "never", "static"]);
 const PARAM_RE = /^\s*(?:(?:public|protected|private)(?:\(set\))?\s+|readonly\s+|final\s+)*([\s\S]*?)\s*&?\s*(?:\.\.\.\s*)?(\$[A-Za-z_][A-Za-z0-9_]*)/;
-const CTOR_RE = /(?<![A-Za-z0-9_$])function\s+(?:&\s*)?__construct\s*\(/gi;
+/** `function name(`, `function (`, and `fn (`; a method call named `function` or `fn` is not one. */
+const FUNCTION_RE = /(?<![A-Za-z0-9_$>:\\])(function|fn)\s*(?:&\s*)?([A-Za-z_][A-Za-z0-9_]*)?\s*\(/g;
 
 /** The class Container::resolveDependencies would build for a declared type, as Util::getParameterClassName decides it. */
 function parameterClass(typeText: string, body: TypeBody | null, table: UseTable): string | null {
@@ -841,17 +854,23 @@ function parameterClass(typeText: string, body: TypeBody | null, table: UseTable
   return expandClass(table, t);
 }
 
-/** Every constructor parameter that carries an attribute, with the constructor's class. */
-function constructorParams(
+/** Every function parameter that carries an attribute, with what the function is and the type it sits in. */
+function attributedParams(
   source: string, mask: string, table: UseTable, bodies: TypeBody[], lineAt: (off: number) => number, relFile: string,
-): ConstructorParam[] {
-  const out: ConstructorParam[] = [];
-  CTOR_RE.lastIndex = 0;
-  for (const m of mask.matchAll(CTOR_RE)) {
+): AttributedParam[] {
+  const out: AttributedParam[] = [];
+  FUNCTION_RE.lastIndex = 0;
+  for (const m of mask.matchAll(FUNCTION_RE)) {
+    const name = m[2] ?? null;
+    if (m[1] === "fn" && name !== null) continue;
     const open = m.index! + m[0]!.length - 1;
     const captured = captureArgs(mask, open);
     if (!captured) continue;
     const body = enclosingBody(bodies, m.index!);
+    const named = enclosingBody(bodies.filter((x) => x.name !== null), m.index!);
+    const fn: AttributedParam["fn"] = name === null ? "closure"
+      : name.toLowerCase() === "__construct" ? "constructor"
+        : body ? "method" : "function";
     const base = open + 1;
     for (const [a, b] of topLevelRanges(captured.args)) {
       const run = attributeRun(source, mask, table, lineAt, base + a);
@@ -859,8 +878,10 @@ function constructorParams(
       const rest = PARAM_RE.exec(mask.slice(run.end, base + b));
       const typeText = rest ? rest[1]!.trim() : "";
       out.push({
+        fn,
         owner: body?.name ?? null,
         ownerKind: body?.kind ?? null,
+        scope: named?.name ?? null,
         name: rest?.[2] ?? expr(source.slice(run.end, base + b)),
         typeText,
         typeClass: parameterClass(typeText, body, table),
