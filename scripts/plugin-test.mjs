@@ -103,7 +103,17 @@ if (identity[0]?.matcher) {
     re.test(toolName("plan_status")) && re.test(toolName("plan_resolve_task")) && !re.test(toolName("note_get")) && !re.test("mcp__plugin_other_stackmap__plan_status") && !re.test(`x${toolName("plan_status")}`),
     identity[0].matcher);
 }
-check("plan-store.mjs is a library, not a hook (never reads a payload)", !/readPayload/.test(read("scripts/plan-store.mjs")));
+const sanity = entries.filter((e) => e.script === "fetch-sanity.mjs");
+check("fetch-sanity runs once, after a tool call", sanity.length === 1 && sanity[0].event === "PostToolUse", JSON.stringify(sanity));
+if (sanity[0]?.matcher) {
+  const re = new RegExp(sanity[0].matcher);
+  const fetchers = ["WebFetch", "mcp__fetch__fetch", "mcp__web__fetch_url"];
+  const readers = ["mcp__x64dbg__read_memory", "mcp__claude-artifacts__read_artifact", "Read", "xWebFetch", "WebFetchy"];
+  check("the fetch-sanity matcher covers fetch tools and no ordinary read tool",
+    fetchers.every((t) => re.test(t)) && !readers.some((t) => re.test(t)),
+    `${sanity[0].matcher}: missed ${fetchers.filter((t) => !re.test(t))}, matched ${readers.filter((t) => re.test(t))}`);
+}
+check("plan-store.mjs is a library, not a hook (never reads a payload)",!/readPayload/.test(read("scripts/plan-store.mjs")));
 
 console.log("\n-- launchers --");
 // Git records the executable bit, so it's read from the index: that works on a Windows checkout too.
