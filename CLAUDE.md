@@ -215,24 +215,29 @@ ref the brief names, or `main`, and report `<ref>@<sha>`. When no ref is named a
 branch isn't `main`, the auditor uses `main`. Don't make an agent silently switch to the current
 branch.
 
-### Three kinds of edge, never conflated
+### Four kinds of edge, never conflated
 
 | kind | Source | `via` |
 |---|---|---|
-| `container` | `$this->app->bind/singleton/scoped/instance` | `container:bind`, … |
-| `contextual` | `when(X)->needs(Y)->give(Z)` | `container:when-needs-give` |
+| `container` | `$this->app->bind/singleton/scoped/instance`; a service provider's `$bindings`/`$singletons`; `#[Bind]`/`#[BindWhen]`, or only `#[Singleton]`/`#[Scoped]`, on a class or interface | `container:bind`, …, `container:bindings-property`, `container:singletons-property`, `container:attribute-bind`, `container:attribute-bind-when`, `container:attribute-singleton`, `container:attribute-scoped` |
+| `contextual` | `when(X)->needs(Y)->give(Z)`; `#[Give(Z)]` or another contextual attribute on a constructor parameter | `container:when-needs-give`, `container:attribute-give`, `container:attribute-contextual` |
 | `declaration` | PHP `extends` / `implements` | `php:implements`, `php:extends` |
+| `extension` | `$this->app->extend(X, closure)` | `container:extend` |
 
-`resolveSymbol` keeps them in six separate fields (`implementedBy`/`implements`,
-`subtypes`/`supertypes`, `injections`/`injectedInto`); never merge them. `resolutionTable()`
-defaults to container + contextual; declaration edges come only when asked for.
+`resolveSymbol` keeps them in seven separate fields (`implementedBy`/`implements`,
+`subtypes`/`supertypes`, `injections`/`injectedInto`, `extensions`), plus `tags` for `tag()`
+membership; never merge them. Container edges carry a `lifetime` (bind, singleton, scoped). An
+extension's concrete is null: the decorator is a closure. `resolutionTable()` defaults to
+container + contextual + extension; declaration edges come only when asked for.
 
 ### `caveats` keeps an empty result from reading as a negative
 
 `SymbolHit.caveats` reports runtime-computed binding sites (with file:line), calls skipped for a
 non-container receiver, and which directories were scanned. Any code path that cannot extract
 something adds a caveat or a `stats()` counter (`computedAbstractSites`,
-`skippedNonContainerCalls`, `closureBindings`) — never `continue` silently.
+`skippedNonContainerCalls`, `closureBindings`, `computedTagCalls`, `undeterminedProviderProperties`,
+`undeterminedParameterAttributes`, `contextualAttributesWithoutClassType`,
+`unownedConstructorAttributes`) — never `continue` silently.
 
 ### PHP extraction: receiver whitelist, and what may be inferred
 
@@ -241,16 +246,30 @@ something adds a caveat or a `stats()` counter (`computedAbstractSites`,
 `Container::getInstance()`), read backwards over a 96-char window:
 
 - container receiver → an edge;
-- some other receiver (`Route::bind`, `$query->when`) → a `SkippedCall`, counted and surfaced;
+- some other receiver (`Route::bind`, `$query->when`, `$validator->extend`, `$event->tag`) → a
+  `SkippedCall`, counted and surfaced;
 - no receiver at all (a method declaration, a bare call) → ignored.
+
+The same whitelist decides `extend(` and `tag(`.
 
 A computed abstract is emitted with the source text and `computedAbstract: true`, never dropped.
 The only inference allowed is expanding a `foreach` over a class-const array declared in the same
 file, with `inferredFrom` set. Do not extend it to properties, method returns, merged arrays, or
 other files.
 
+Reading a service provider's `$bindings`/`$singletons` and the container attributes is direct
+extraction of bindings as written, not that inference. An entry that isn't a literal
+`Abstract::class => Concrete::class` pair is a computed abstract with its source text. Whether a
+class is a service provider (extends `Illuminate\Support\ServiceProvider` directly or through
+scanned parents) and whether a constructor-parameter attribute is contextual (in
+`Illuminate\Container\Attributes\`, or a scanned class implementing
+`Illuminate\Contracts\Container\ContextualAttribute`) are decided over every root's
+declarations. A chain that leaves the scanned code is counted and named in caveats, never guessed.
+PHP's own attributes (`\SensitiveParameter`, …) are neither edges nor counted.
+
 Declarations are parsed from every file matching `DECL_HINT`. `DECL_RE` is line-anchored so
-`Foo::class`, `self::class`, and docblock prose can't match.
+`Foo::class`, `self::class`, and docblock prose can't match; it steps over attribute groups written
+on the declaration's own line.
 
 `src/php/literals.ts` is what `stackmap_xref` searches in a PHP project: a one-pass scanner that knows
 whether it is in code, a comment, or a string, so a literal in a comment is not reported as a use. What
