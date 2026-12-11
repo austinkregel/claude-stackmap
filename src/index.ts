@@ -46,10 +46,14 @@ const PLAN_TOOLS = [
     name: "plan_status",
     description:
       "This session's plans: the active plan with its open tasks, the parent plans above it (each with the task it resumes at), open child plans, and plans that are paused, delivered, or drafts. " +
-      "With 'id', instead returns that one plan's full record with its parent plans.",
+      "With 'id', instead returns that one plan's full record with its parent plans. The edit tools answer with ids and progress only; call this for the task text.",
     inputSchema: {
       type: "object",
-      properties: { ...STAMP_ARG, id: { type: "string", description: "A plan id: return its full record instead of the session overview." } },
+      properties: {
+        ...STAMP_ARG,
+        id: { type: "string", description: "A plan id: return its full record instead of the session overview." },
+        source_text: { type: "boolean", description: "With 'id': include the markdown an imported plan came from (default false; its length is always given)." },
+      },
       additionalProperties: false,
     },
   },
@@ -58,7 +62,8 @@ const PLAN_TOOLS = [
     description:
       "Create a plan and make it this session's active plan. With no active plan this creates a root plan. With one, pass 'from_task' to open a child: " +
       "the active plan is paused at that task and becomes active again when the child closes. Refused when a plan is active and 'from_task' is missing. " +
-      "With 'plan_mode', imports an approved plan-mode plan once: its unchecked top-level checklist items become the tasks, and the plan file is not read again.",
+      "With 'plan_mode', imports an approved plan-mode plan once: its unchecked top-level checklist items become the tasks, and the plan file is not read again. " +
+      "Returns the new plan's id and task ids; an import's tasks are listed with their first line.",
     inputSchema: {
       type: "object",
       properties: {
@@ -82,7 +87,7 @@ const PLAN_TOOLS = [
   {
     name: "plan_select",
     description:
-      "Make a plan this session's active plan; the currently active one is paused. A plan owned by another session moves here only with take_over: true, and then its whole open tree (parents and children) moves with it.",
+      "Make a plan this session's active plan; the currently active one is paused. A plan owned by another session moves here only with take_over: true, and then its whole open tree (parents and children) moves with it. Returns the plan's open tasks with their text.",
     inputSchema: {
       type: "object",
       properties: {
@@ -113,7 +118,7 @@ const PLAN_TOOLS = [
   },
   {
     name: "plan_add_task",
-    description: "Add tasks to a plan you own, at the end or after a given task.",
+    description: "Add tasks to a plan you own, at the end or after a given task. Returns the new task ids and the plan's progress.",
     inputSchema: {
       type: "object",
       properties: {
@@ -130,7 +135,8 @@ const PLAN_TOOLS = [
     name: "plan_update_task",
     description:
       "Change a task's text, or move it between todo, doing, and done. Done needs 'evidence' (a test run, a commit sha, a file). " +
-      "Final states other than done (not_needed, wont_deliver, already_done) go through plan_resolve_task, and only after the user says so.",
+      "Final states other than done (not_needed, wont_deliver, already_done) go through plan_resolve_task, and only after the user says so. " +
+      "Returns the task's new state and the plan's progress (final count, doing, next todo), by id.",
     inputSchema: {
       type: "object",
       properties: {

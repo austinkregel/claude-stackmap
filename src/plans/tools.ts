@@ -68,8 +68,35 @@ function planModeArg(tool: string, value: unknown): PlanModeRef | undefined {
   return { plan_file: v.plan_file, sha256: v.sha256 };
 }
 
+/**
+ * What each tool sends back is context the agent pays for on every call, so an edit answers with what
+ * it changed and `progress`, never the task list. The list, with its text, comes from plan_status and
+ * plan_select, which are called to catch up.
+ */
 const openTasks = (p: Plan) => p.tasks.filter((t) => !store.FINAL_STATES.includes(t.state));
 const taskLine = (t: Task) => ({ id: t.id, state: t.state, text: t.text, children: t.children });
+
+/** Where a plan stands, by task id only: how many tasks are final, which are doing, and the next todo. */
+function progress(p: Plan) {
+  const final = p.tasks.filter((t) => store.FINAL_STATES.includes(t.state)).length;
+  return {
+    plan: p.id,
+    final: `${final}/${p.tasks.length}`,
+    doing: p.tasks.filter((t) => t.state === "doing").map((t) => t.id).join(", ") || null,
+    next: p.tasks.find((t) => t.state === "todo")?.id ?? null,
+  };
+}
+
+/** A task's first line, cut at 100 characters and marked when cut. */
+function firstLine(text: string) {
+  const line = text.split("\n")[0]!;
+  return line.length > 100 || line !== text ? `${line.slice(0, 100)} …` : line;
+}
+
+/** The plan record without the text of an imported plan file, which can be as long as the plan; `source_text` asks for it. */
+function withoutSourceText(p: Plan) {
+  return { ...p, source: { ...p.source, revisions: p.source.revisions.map(({ text, ...r }) => ({ ...r, text_chars: text.length })) } };
+}
 
 function summary(p: Plan) {
   const done = p.tasks.filter((t) => store.FINAL_STATES.includes(t.state)).length;
@@ -87,30 +114,35 @@ function ancestors(s: PlanStore, p: Plan) {
   return out;
 }
 
+/** A plan as an agent picking it up needs it: its open tasks with their text, and its place in the tree. */
+function openView(s: PlanStore, p: Plan) {
+  return {
+    ...summary(p),
+    deliverable: p.deliverable,
+    executor: p.executor,
+    openTasks: openTasks(p).map(taskLine),
+    ancestors: ancestors(s, p),
+    openChildren: p.tasks.flatMap((t) => t.children).map((c) => s.get(c)).filter((c) => c.status !== "closed").map(summary),
+  };
+}
+
 export function planStatus(s: PlanStore, args: any) {
   const T = "plan_status";
   const who = stamp(T, args._stackmap);
   const id = stringArg(T, "id", args.id);
+  const sourceText = booleanArg(T, "source_text", args.source_text, false);
   if (id !== undefined) {
     const plan = s.get(id);
-    return { plan, ancestors: ancestors(s, plan) };
+    return { plan: sourceText ? plan : withoutSourceText(plan), ancestors: ancestors(s, plan) };
   }
+  if (sourceText) throw new Error(`${T}: 'source_text' needs 'id', the plan whose imported text to return.`);
   const { plans, malformed } = s.list();
   const mine = plans.filter((p) => p.owner.session_id === who.session_id);
   const active = store.activePlan(s, who.session_id);
   return {
     plansDir: s.dir,
     session: who.session_id,
-    active: active
-      ? {
-          ...summary(active),
-          deliverable: active.deliverable,
-          executor: active.executor,
-          openTasks: openTasks(active).map(taskLine),
-          ancestors: ancestors(s, active),
-          openChildren: active.tasks.flatMap((t) => t.children).map((c) => s.get(c)).filter((c) => c.status !== "closed").map(summary),
-        }
-      : null,
+    active: active ? openView(s, active) : null,
     paused: mine.filter((p) => p.status === "paused").map(summary),
     delivered: mine.filter((p) => p.status === "delivered").map(summary),
     drafts: mine.filter((p) => p.status === "draft").map(summary),
@@ -137,16 +169,29 @@ export function planCreate(s: PlanStore, args: any) {
   // The store decides whether a plan may open here; this only routes to the right operation.
   if (from_task === undefined) {
     const plan = store.createPlan(s, actorOf(who), input);
-    return { created: plan.id, plan, ...imported(plan) };
+    return { created: plan.id, status: plan.status, ...createdTasks(plan), ...imported(plan) };
   }
   const r = store.createChild(s, actorOf(who), { ...input, from_task });
   return {
     created: r.plan.id,
-    plan: r.plan,
+    status: r.plan.status,
+    parent: r.plan.parent,
+    ...createdTasks(r.plan),
     paused: { id: r.parent.id, resume_at: r.parent.resume_at },
     note: `When "${r.plan.id}" closes, "${r.parent.id}" becomes active again at task ${r.parent.resume_at}.`,
     ...imported(r.plan),
   };
+}
+
+/**
+ * The new plan's task ids. The caller knows the text of tasks it passed, so those come back as a range
+ * in the order given; an import's tasks were picked out of the plan file here, so each is listed with
+ * its first line.
+ */
+function createdTasks(p: Plan) {
+  if (p.source.kind === "plan-mode") return { tasks: p.tasks.map((t) => ({ id: t.id, text: firstLine(t.text) })) };
+  const ids = p.tasks.map((t) => t.id);
+  return { taskIds: ids.length === 0 ? null : ids.length === 1 ? ids[0]! : `${ids[0]}-${ids[ids.length - 1]}, in the order given` };
 }
 
 /** For a plan-mode import: the checklist items that didn't become tasks, read from the recorded text. */
@@ -163,7 +208,7 @@ export function planSelect(s: PlanStore, args: any) {
   const T = "plan_select";
   const who = stamp(T, args._stackmap);
   const r = store.selectPlan(s, actorOf(who), { id: requireString(T, "id", args.id), take_over: booleanArg(T, "take_over", args.take_over, false) });
-  return { active: r.plan.id, paused: r.paused, takenOverFrom: r.movedFrom, moved: r.moved, plan: r.plan };
+  return { active: r.plan.id, paused: r.paused, takenOverFrom: r.movedFrom, moved: r.moved, plan: openView(s, r.plan) };
 }
 
 const LIST_STATUSES = store.PLAN_STATUSES as readonly string[];
@@ -210,7 +255,7 @@ export function planAddTask(s: PlanStore, args: any) {
   const tasks = stringListArg(T, "tasks", args.tasks);
   if (tasks === undefined) throw new Error(`${T} requires 'tasks'.`);
   const r = store.addTasks(s, actorOf(who), { id: requireString(T, "id", args.id), tasks, after: stringArg(T, "after", args.after) });
-  return { added: r.added, tasks: r.plan.tasks.map(taskLine) };
+  return { added: r.added, ...progress(r.plan) };
 }
 
 const UPDATE_STATES = ["todo", "doing", "done"] as const;
@@ -229,7 +274,7 @@ export function planUpdateTask(s: PlanStore, args: any) {
     state: state as (typeof UPDATE_STATES)[number] | undefined,
     evidence: stringArg(T, "evidence", args.evidence),
   });
-  return { task: r.task, openTasks: openTasks(r.plan).map(taskLine) };
+  return { task: { id: r.task.id, state: r.task.state }, ...progress(r.plan) };
 }
 
 export function planResolveTask(s: PlanStore, args: any) {
@@ -252,7 +297,7 @@ export function planResolveTask(s: PlanStore, args: any) {
     user_quote: requireString(T, "user_quote", args.user_quote),
     transcript_uuid: who.transcript_uuid,
   });
-  return { resolved: r.resolved, state, openTasks: openTasks(r.plan).map(taskLine) };
+  return { resolved: r.resolved, state, ...progress(r.plan) };
 }
 
 export function planClose(s: PlanStore, args: any) {

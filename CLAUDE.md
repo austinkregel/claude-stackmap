@@ -371,6 +371,10 @@ that isn't on disk yields `exists: false` with the candidate path.
   after `/clear`, and it gets no `CLAUDE_PID` (verified on Claude Code 2.1.231 and 2.1.270). Every
   `plan_*` call carries `_stackmap`, stamped by `plan-identity.mjs` from the hook payload; the server
   refuses a call without it. Never read session identity from the server's environment.
+- A plan tool's answer is context the agent pays for on every call. An edit answers with what it
+  changed and `progress` (final count, doing, next todo, by id), never the task list; `plan_status`
+  and `plan_select` are how an agent catches up on task text, and an imported plan's markdown comes
+  back only with `source_text`. smoke fails if an edit's answer grows with the plan.
 - `plan-identity.mjs` sets no `permissionDecision` (user decision): the user's permission prompts
   apply to plan tools. `plan_resolve_task` is marked `_meta["anthropic/requiresUserInteraction"]`,
   and it is the only tool that may set `not_needed`, `wont_deliver`, or `already_done` (user

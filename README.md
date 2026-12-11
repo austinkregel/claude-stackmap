@@ -466,13 +466,17 @@ makes the parent active again there.
 
 | Tool | Does |
 |---|---|
-| `plan_status` | this session's active plan, open tasks, parent chain, open children; paused, delivered, and draft plans. With `id`, one plan's full record with its parents |
+| `plan_status` | this session's active plan, open tasks, parent chain, open children; paused, delivered, and draft plans. With `id`, one plan's full record with its parents; an imported plan's markdown only with `source_text: true` |
 | `plan_create` | a root plan, made active; with `from_task`, a child of the active plan, pausing it at that task. A plan already active and no `from_task` is refused, and so is `from_task` with no active plan. With `plan_mode`, imports an approved plan-mode plan (below) |
 | `plan_select` | make a plan active, pausing the current one; `take_over` moves another session's plan here |
 | `plan_list` | plans filtered by `status`, `project`, `owner` (`"me"`), `under` |
 | `plan_add_task`, `plan_update_task` | add tasks; change text or move between `todo`, `doing`, `done` |
 | `plan_resolve_task` | set `not_needed`, `wont_deliver`, or `already_done` with your quoted words |
 | `plan_close` | close a plan and resume its parent |
+
+Creating or editing a plan answers with ids and progress only (how many tasks are final, which are
+`doing`, the next `todo`), so a long plan doesn't cost context on every edit. `plan_status` and
+`plan_select` list the open tasks with their text.
 
 ### Importing a plan-mode plan
 

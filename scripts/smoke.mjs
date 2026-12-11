@@ -431,7 +431,7 @@ try {
 
       r = await call("plan_create", { ...as(me), title: "Ship payments", deliverable: { kind: "in-place" }, tasks: ["wire stripe", "add tests"] });
       const rootId = r.body?.created;
-      check("plan_create makes an active root plan", Boolean(rootId) && r.body?.plan?.status === "active" && r.body.plan.tasks.length === 2, r.show);
+      check("plan_create makes an active root plan and returns its task ids, not the plan", Boolean(rootId) && r.body?.status === "active" && r.body.taskIds === "t1-t2, in the order given" && r.body.plan === undefined, r.show);
       r = await call("plan_create", { ...as(me), title: "Second", deliverable: { kind: "in-place" } });
       check("a second plan without from_task is refused, and the refusal names from_task", r.isError && /already has active plan/.test(r.text) && /from_task/.test(r.text), r.show);
       r = await call("plan_create", { ...as({ ...me, session_id: "s2" }), title: "Bad", deliverable: "in-place" });
@@ -445,20 +445,20 @@ try {
       check("plan_status shows the child active, with its parent chain", r.body?.active?.id === childId && r.body.active.ancestors?.[0]?.id === rootId && r.body.active.ancestors[0].resume_at === "t1" && r.body.paused?.[0]?.id === rootId, r.show);
 
       r = await call("plan_add_task", { ...as(me), id: childId, tasks: ["write up findings"] });
-      check("plan_add_task appends", r.body?.added?.join() === "t2", r.show);
+      check("plan_add_task returns the new ids and progress", r.body?.added?.join() === "t2" && r.body?.final === "0/2" && r.body?.next === "t1", r.show);
       r = await call("plan_update_task", { ...as(me), id: childId, task: "t1", state: "done" });
       check("done without evidence is refused", r.isError && /needs evidence/.test(r.text), r.show);
       r = await call("plan_update_task", { ...as(me), id: childId, task: "t1", state: "not_needed" });
       check("plan_update_task refuses the user-only states", r.isError && /must be one of todo, doing, done/.test(r.text), r.show);
       r = await call("plan_update_task", { ...as(me), id: childId, task: "t1", state: "done", evidence: "retry code read: src/Webhooks.php" });
-      check("done with evidence is recorded", r.body?.task?.state === "done" && r.body?.openTasks?.map((t) => t.id).join() === "t2", r.show);
+      check("done with evidence is recorded, and the answer is the change plus progress by id", r.body?.task?.state === "done" && r.body?.final === "1/2" && r.body?.next === "t2" && r.body?.doing === null && !r.text.includes("write up findings"), r.show);
 
       r = await call("plan_resolve_task", { ...as(me), id: childId, tasks: ["t2"], state: "not_needed", reason: "covered", user_quote: "skip the write-up" });
       check("plan_resolve_task without the hook's transcript record is refused", r.isError && /can't be verified/.test(r.text), r.show);
       r = await call("plan_resolve_task", { ...as({ ...me, transcript_uuid: "uuid-7" }), id: childId, tasks: ["t2"], state: "done", reason: "covered", user_quote: "skip the write-up" });
       check("plan_resolve_task refuses done", r.isError && /must be one of not_needed/.test(r.text), r.show);
       r = await call("plan_resolve_task", { ...as({ ...me, transcript_uuid: "uuid-7" }), id: childId, tasks: ["t2"], state: "not_needed", reason: "covered", user_quote: "skip the write-up" });
-      check("plan_resolve_task records the state with the stamped transcript uuid", r.body?.resolved?.join() === "t2" && r.body?.openTasks?.length === 0, r.show);
+      check("plan_resolve_task records the state with the stamped transcript uuid", r.body?.resolved?.join() === "t2" && r.body?.final === "2/2" && r.body?.next === null, r.show);
       r = await call("plan_status", { ...as(me), id: childId });
       check("plan_status with an id returns that record with the resolution", r.body?.plan?.tasks?.[1]?.resolution?.transcript_uuid === "uuid-7" && r.body.ancestors?.[0]?.id === rootId, r.show);
 
@@ -530,10 +530,18 @@ try {
         check("the hook offers a root import with the plan file and its sha256", a.h.status === 0 && a.args?.plan_mode?.plan_file === rootFile && /^[0-9a-f]{64}$/.test(a.args?.plan_mode?.sha256 ?? "") && a.args.from_task === undefined, a.h.raw);
         r = await stampedCreate({ ...a.args, title: "Payments v2", deliverable: { kind: "in-place" } });
         const importedId = r.body?.created;
-        check("plan_create with plan_mode imports the checklist as tasks", Boolean(importedId) && JSON.stringify(r.body.plan.tasks.map((t) => t.text)) === JSON.stringify(["add the refund endpoint\n- with idempotency keys", "add tests"]), r.show);
-        check("…records the source as plan-mode with one revision", r.body?.plan?.source?.kind === "plan-mode" && r.body.plan.source.revisions.length === 1 && r.body.plan.source.revisions[0].sha256 === a.args.plan_mode.sha256 && r.body.plan.source.revisions[0].plan_file === rootFile, r.show);
+        check("plan_create with plan_mode lists each imported task by id and first line", Boolean(importedId) && JSON.stringify(r.body.tasks) === JSON.stringify([{ id: "t1", text: "add the refund endpoint …" }, { id: "t2", text: "add tests" }]), r.show);
         check("…and lists the checked item as not imported", JSON.stringify(r.body?.notImported) === JSON.stringify([{ line: 3, text: "spike done", reason: "checked" }]), r.show);
-        check("…owned by the stamped session", r.body?.plan?.owner?.session_id === "import-session", r.show);
+        const mine = { _stackmap: { ...me, session_id: "import-session" }, id: importedId };
+        let rec = await call("plan_status", mine);
+        const rev = rec.body?.plan?.source?.revisions?.[0];
+        check("plan_status with the id has each task's whole text", JSON.stringify(rec.body?.plan?.tasks?.map((t) => t.text)) === JSON.stringify(["add the refund endpoint\n- with idempotency keys", "add tests"]), rec.show);
+        check("…records the source as plan-mode with one revision, naming the text's length instead of repeating it", rec.body?.plan?.source?.kind === "plan-mode" && rec.body.plan.source.revisions.length === 1 && rev.sha256 === a.args.plan_mode.sha256 && rev.plan_file === rootFile && rev.text === undefined && rev.text_chars === readFileSync(rootFile, "utf8").length, rec.show);
+        check("…owned by the stamped session", rec.body?.plan?.owner?.session_id === "import-session", rec.show);
+        rec = await call("plan_status", { ...mine, source_text: true });
+        check("source_text returns the imported markdown", rec.body?.plan?.source?.revisions?.[0]?.text === readFileSync(rootFile, "utf8"), rec.show);
+        rec = await call("plan_status", { ...mine, id: undefined, source_text: true });
+        check("source_text without an id is refused", rec.isError && /'source_text' needs 'id'/.test(rec.text), rec.show);
 
         r = await call("plan_update_task", { _stackmap: { ...me, session_id: "import-session" }, id: importedId, task: "t1", state: "doing" });
         const childFile = join(sandbox, "approved-child.md");
@@ -541,7 +549,17 @@ try {
         a = approve(childFile);
         check("with one doing task, the hook offers a child import at that task", a.args?.from_task === "t1" && a.context.includes(`child of the active plan "${importedId}" at its doing task t1`), a.context);
         r = await stampedCreate({ ...a.args, title: "Ledger column", deliverable: { kind: "in-place" } });
-        check("the import becomes a child of the doing task, and the parent is paused there", r.body?.plan?.parent?.plan === importedId && r.body.plan.parent.task === "t1" && r.body?.paused?.id === importedId && r.body.plan.tasks[0].text === "add the ledger column", r.show);
+        check("the import becomes a child of the doing task, and the parent is paused there", r.body?.parent?.plan === importedId && r.body.parent.task === "t1" && r.body?.paused?.id === importedId && r.body.tasks?.[0]?.text === "add the ledger column", r.show);
+
+        // What an edit sends back is context the agent pays for on every call, so it must not grow with the plan.
+        const big = { ...me, session_id: "big-plan" };
+        r = await call("plan_create", { ...as(big), title: "Big", deliverable: { kind: "in-place" }, tasks: Array.from({ length: 60 }, (_, i) => `Step ${i + 1}: ${"detail ".repeat(20)}`) });
+        const bigId = r.body?.created;
+        const sizes = { create: r.text.length };
+        sizes.update = (await call("plan_update_task", { ...as(big), id: bigId, task: "t1", state: "doing" })).text.length;
+        sizes.add = (await call("plan_add_task", { ...as(big), id: bigId, tasks: ["one more"] })).text.length;
+        sizes.resolve = (await call("plan_resolve_task", { ...as({ ...big, transcript_uuid: "uuid-8" }), id: bigId, tasks: ["t2"], state: "not_needed", reason: "x", user_quote: "skip it" })).text.length;
+        check("creating and editing a 60-task plan answers in under 300 characters each", Object.values(sizes).every((n) => n < 300), JSON.stringify(sizes));
 
         const staleFile = join(sandbox, "approved-stale.md");
         writeFileSync(staleFile, "- [ ] first version\n");
