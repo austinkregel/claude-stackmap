@@ -16,7 +16,7 @@ AGENTS.md can override a rule by saying so explicitly.
   on with whatever doesn't depend on it.
 - When the task or environment is broken (a missing file, a credential that fails, a tool that fails
   without an error), say so in your final message; when the stackmap note tools are available, also
-  record it with `note_write` using schema `problem-report@1` (`kind`, `blocking`).
+  record it with `note_write` using schema `problem_report@1` (`kind`, `blocking`).
 
 ## Don't guess — prove it
 <!-- id: prove -->
