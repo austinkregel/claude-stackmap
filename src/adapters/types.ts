@@ -170,6 +170,8 @@ export interface CompiledFunction {
   name: string;
   entry: string;
   size: number;
+  /** The normalized hash of its instructions (adapters/ghidra/normalize.ts), or null when it has none. */
+  hash: string | null;
   signature: string | null;
   /** The plate comment at the entry, which Ghidra shows as the function's header. */
   plate_comment: string | null;
@@ -178,7 +180,8 @@ export interface CompiledFunction {
   calling_convention: string | null;
   noreturn: boolean;
   thunk_of: string | null;
-  source: string | null;
+  /** Where the name came from: DEFAULT when Ghidra generated it (FUN_00401000). */
+  source: string;
   decompile: string;
   decompile_error: string | null;
   pseudocode: string | null;
@@ -293,8 +296,48 @@ export interface SourceXrefHit {
   context: Array<{ line: number; text: string }>;
 }
 
+/** What tells one function from another, and whether its code is the same. */
+export interface FunctionIdentity {
+  name: string;
+  entry: string;
+  /** DEFAULT: Ghidra generated the name from the address. Anything else: the function was named. */
+  source: string;
+  /** Null for a function with no instructions in the export. */
+  hash: string | null;
+}
+
+/** Whether an export still matches the Ghidra project it came from. */
+export type ExportFreshness = { state: "fresh" } | { state: "stale" | "unknown"; reason: string };
+
+/** The functions of one program. */
+export interface ProgramFunctions {
+  program: string;
+  root: IndexRoot;
+  freshness: ExportFreshness;
+  /** Every function with exactly this name: Ghidra allows several, such as a thunk and its target. */
+  byName(name: string): FunctionIdentity[];
+  byEntry(address: string): FunctionIdentity | null;
+  /** The function whose body holds the address. */
+  containing(address: string): FunctionIdentity | null;
+  /** The first `limit` functions with this hash, in address order, and how many there are. */
+  byHash(hash: string, limit: number): { functions: FunctionIdentity[]; total: number };
+}
+
+/**
+ * Every program of an index as its exports are now, with synchronous lookups. Take a new one per call:
+ * the adapter closes what this reads from once an export changes.
+ */
+export interface FunctionSnapshot {
+  roots: IndexRoot[];
+  programs: ProgramFunctions[];
+  /** Roots and projects that have no export, so a program missing above may be one of theirs. */
+  warnings: string[];
+}
+
 export interface FunctionLookup {
   getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }>;
+  /** The index's functions as its exports are now, which is what a note's function stamps compare with. */
+  snapshot(): Promise<FunctionSnapshot>;
 }
 
 export interface DataLookup {
