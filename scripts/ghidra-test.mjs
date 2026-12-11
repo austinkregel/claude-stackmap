@@ -4,7 +4,7 @@
  * hash, note stamps on functions and their drift, and the staleness check against a Ghidra project. Every fixture is written here as JSON and a directory layout — no Ghidra,
  * and no real project. Needs `npm run build`.
  */
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -217,6 +217,25 @@ try {
     check("an export that is not an object is an error", r.ok, r.detail);
     r = await rejects(() => readExport(writeExport("badjson", '{"counts": {oops}}'), { value: () => {}, element: () => {} }), /counts.*not JSON|not JSON.*counts/s);
     check("a value that is not JSON is an error naming its key", r.ok, r.detail);
+
+    // Windows won't let Ghidra's next export replace a file that is still open, so a read refused
+    // part-way must have closed it by the time it returns. Elsewhere, count this process's open files.
+    // The file is several of the reader's 1 MB chunks long, so a read is under way when the error comes.
+    const refusedPath = join(sandbox, "refused.json");
+    writeFileSync(refusedPath, JSON.stringify({ format_version: FORMAT_VERSION, strings: Array.from({ length: 80000 }, (_, i) => ({ address: `0x${i.toString(16)}`, value: "x".repeat(40) })) }));
+    const openFiles = () => (process.platform === "win32" ? 0 : readdirSync("/dev/fd").length);
+    await new Promise((done) => setTimeout(done, 100)); // a file an earlier read left closing would hide this one
+    const openBefore = openFiles();
+    r = await rejects(() => readExport(refusedPath, { value: () => { throw new Error("refused part-way"); }, element: () => {} }), /refused part-way/);
+    const leftOpen = openFiles() - openBefore;
+    let replace = null;
+    try {
+      writeFileSync(`${refusedPath}.tmp`, "{}");
+      renameSync(`${refusedPath}.tmp`, refusedPath);
+    } catch (err) {
+      replace = err.message;
+    }
+    check("a refused export is closed when the read returns, so a new one can replace it", r.ok && leftOpen === 0 && replace === null, `${r.detail}; files left open: ${leftOpen}; replacing it: ${replace ?? "worked"}`);
   }
 
   console.log("\n-- building the index --");
