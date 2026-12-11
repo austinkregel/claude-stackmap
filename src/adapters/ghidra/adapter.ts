@@ -1,15 +1,21 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, join, relative } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { IndexConfig } from "../../config.js";
 import type {
   AdapterFactory,
   AdapterStats,
+  CompiledComment,
+  CompiledData,
   CompiledFunction,
   CompiledTypeLayout,
+  DataLookup,
+  DataReference,
   Detection,
   FunctionLookup,
   IndexedAdapter,
   IndexRoot,
+  RelatedComment,
   RootStats,
   TypeLayoutField,
   TypeLookup,
@@ -39,6 +45,79 @@ interface LoadedExport {
   path: string;
   program: string;
   index: OpenIndex;
+}
+
+/** Comment kinds in the order Ghidra's listing shows them around a code unit. */
+const KIND_ORDER = "CASE kind WHEN 'plate' THEN 0 WHEN 'pre' THEN 1 WHEN 'eol' THEN 2 WHEN 'post' THEN 3 ELSE 4 END";
+
+/** Cut text at `max` bytes of UTF-8 without splitting a character. */
+export function cutUtf8(text: string, max: number): { value: string; cut: { shown_bytes: number; full_bytes: number } | null } {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= max) return { value: text, cut: null };
+  let end = max;
+  // A continuation byte (10xxxxxx) at the cut means the character before it would be split.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return { value: bytes.subarray(0, end).toString("utf8"), cut: { shown_bytes: end, full_bytes: bytes.length } };
+}
+
+/** Lookups by address over one export's index that several tools share. */
+class Places {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * The function whose body holds the address. Ghidra refuses overlapping bodies, so only the nearest
+   * range starting before can hold it; a BETWEEN here would scan half the ranges for every reference.
+   */
+  functionAt(key: string): { entry: string; name: string } | null {
+    const row = this.db.prepare("SELECT f.entry, f.name, b.hi_key FROM function_bodies b JOIN functions f ON f.entry = b.entry WHERE b.lo_key <= ? ORDER BY b.lo_key DESC LIMIT 1").get(key) as { entry: string; name: string; hi_key: string } | undefined;
+    return row && row.hi_key >= key ? { entry: row.entry, name: row.name } : null;
+  }
+
+  /** The data label at the address (the primary one first), or else the typed item that contains it. */
+  dataAt(key: string): { address: string; name: string; key: string; end: string | null } | null {
+    const exact = this.db.prepare("SELECT address, name, address_key, end_key FROM data WHERE address_key = ? ORDER BY primary_label DESC, name LIMIT 1").get(key) as Record<string, string | null> | undefined;
+    if (exact) return { address: exact.address!, name: exact.name!, key: exact.address_key!, end: exact.end_key ?? null };
+    // Typed items don't overlap (each is a code unit), so only the nearest one before can contain it.
+    const before = this.db.prepare("SELECT address, name, address_key, end_key FROM data WHERE end_key IS NOT NULL AND address_key <= ? ORDER BY address_key DESC, primary_label DESC, name LIMIT 1").get(key) as Record<string, string> | undefined;
+    return before && before.end_key! >= key ? { address: before.address!, name: before.name!, key: before.address_key!, end: before.end_key! } : null;
+  }
+
+  /** Every comment from `lo` to `hi` (address keys, inclusive), in address order. */
+  comments(lo: string, hi = lo): Array<CompiledComment & { key: string }> {
+    return (this.db.prepare(`SELECT address, address_key, kind, text FROM comments WHERE address_key BETWEEN ? AND ? ORDER BY address_key, ${KIND_ORDER}`).all(lo, hi) as Record<string, string>[])
+      .map((r) => ({ address: r.address!, kind: r.kind!, text: r.text!, key: r.address_key! }));
+  }
+
+  /**
+   * The comments at each address, and at the start of the function or data item holding it, for the
+   * addresses something references or is referenced from. `inside(key)` leaves out the item's own span.
+   */
+  related(addresses: Iterable<string>, inside: (key: string) => boolean): RelatedComment[] {
+    const keys = new Set<string>();
+    for (const address of addresses) {
+      const key = keyOf(address, "a referenced address in the export");
+      if (inside(key)) continue;
+      keys.add(key);
+      const fn = this.functionAt(key);
+      if (fn) keys.add(keyOf(fn.entry, "a function entry in the export"));
+      const data = this.dataAt(key);
+      if (data) keys.add(data.key);
+    }
+    const out: RelatedComment[] = [];
+    for (const key of [...keys].filter((k) => !inside(k)).sort()) {
+      for (const c of this.comments(key)) {
+        const data = this.dataAt(key);
+        out.push({
+          address: c.address,
+          kind: c.kind,
+          text: c.text,
+          function: this.functionAt(key),
+          data: data ? { address: data.address, name: data.name } : null,
+        });
+      }
+    }
+    return out;
+  }
 }
 
 const gprFiles = (dir: string): string[] => {
@@ -80,6 +159,9 @@ class GhidraAdapter implements IndexedAdapter {
   }
   get xref(): XrefSearch {
     return { findRefs: (q) => this.findRefs(q) };
+  }
+  get data(): DataLookup {
+    return { getData: (q) => this.getData(q) };
   }
 
   /** Close every index this adapter opened. Lookups after this are refused. */
@@ -155,6 +237,12 @@ class GhidraAdapter implements IndexedAdapter {
     return out;
   }
 
+  /** Commented addresses the export couldn't reach, so an absent comment isn't read as none. */
+  private commentCaveats(e: LoadedExport): string[] {
+    const missed = (e.index.meta.get("counts") as Record<string, number>).comment_addresses_not_exported!;
+    return missed > 0 ? [`${e.program}: ${missed} commented address(es) are outside memory and not external symbols, so their comments are not in this export.`] : [];
+  }
+
   stats(): AdapterStats {
     const roots: RootStats[] = this.roots.map((root) => {
       const mine = (this.loaded ?? []).filter((e) => e.root === root);
@@ -171,6 +259,8 @@ class GhidraAdapter implements IndexedAdapter {
         instructions: sum("instructions"),
         strings: sum("strings"),
         types: sum("types"),
+        data: sum("data"),
+        comments: sum("comments"),
       };
     });
     return {
@@ -181,13 +271,13 @@ class GhidraAdapter implements IndexedAdapter {
     };
   }
 
-  private async getFunction(query: { name?: string; address?: string; limit: number; context: number }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }> {
+  private async getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }> {
     const exports = await this.exports();
     const caveats = [...this.loadWarnings];
     const matches: CompiledFunction[] = [];
     let total = 0;
     for (const e of exports) {
-      caveats.push(...this.caveatsFor(e));
+      caveats.push(...this.caveatsFor(e), ...this.commentCaveats(e));
       const db = e.index.db;
       // By address: the function starting there, or the one whose body contains it. By name: an exact
       // match first, then names containing it, since Ghidra names carry namespaces and templates.
@@ -199,16 +289,45 @@ class GhidraAdapter implements IndexedAdapter {
         rows = db.prepare("SELECT * FROM functions WHERE name = ? OR name LIKE ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, entry_key").all(query.name, `%${query.name}%`, query.name);
       } else throw new Error("stackmap_get_function needs 'name' or 'address'.");
       total += rows.length;
+      const places = new Places(db);
       for (const row of rows.slice(0, Math.max(0, query.limit - matches.length)) as Record<string, unknown>[]) {
         const entry = row.entry as string;
+        const entryKey = row.entry_key as string;
         const name = (e: string) => (db.prepare("SELECT name FROM functions WHERE entry = ?").get(e) as { name?: string } | undefined)?.name ?? null;
-        matches.push({
+        const ranges = db.prepare("SELECT lo_key, hi_key FROM function_bodies WHERE entry = ?").all(entry) as Array<{ lo_key: string; hi_key: string }>;
+        const inBody = (key: string) => key === entryKey || ranges.some((r) => key >= r.lo_key && key <= r.hi_key);
+        // The entry's plate and repeatable comments head the answer. Every other comment in the body is
+        // shown at its instruction, counted when that instruction isn't returned, or listed on its own
+        // when its address is no instruction (data inside the body, such as a jump table).
+        const atEntry = places.comments(entryKey);
+        const header = (kind: string) => atEntry.find((c) => c.kind === kind)?.text ?? null;
+        const bodyComments = [...new Map(
+          [...ranges.flatMap((r) => places.comments(r.lo_key, r.hi_key)), ...atEntry].map((c) => [`${c.key} ${c.kind}`, c]),
+        ).values()].filter((c) => !(c.key === entryKey && (c.kind === "plate" || c.kind === "repeatable")));
+        const instructions = query.context === 0
+          ? []
+          : (db.prepare("SELECT addr, addr_key, text FROM instructions WHERE fn = ? ORDER BY addr_key LIMIT ?").all(entry, query.context) as Record<string, string>[]);
+        const onInstructions = bodyComments.length
+          ? new Set((db.prepare("SELECT addr_key FROM instructions WHERE fn = ?").all(entry) as { addr_key: string }[]).map((r) => r.addr_key))
+          : new Set<string>();
+        const other = bodyComments.filter((c) => !onInstructions.has(c.key));
+        const byKey = new Map<string, typeof bodyComments>();
+        for (const c of bodyComments) if (onInstructions.has(c.key)) byKey.set(c.key, [...(byKey.get(c.key) ?? []), c]);
+        let shown = 0;
+        const disassembly = instructions.map((r) => {
+          const here = byKey.get(r.addr_key!) ?? [];
+          shown += here.length;
+          return here.length ? { address: r.addr!, text: r.text!, comments: here.map((c) => ({ kind: c.kind, text: c.text })) } : { address: r.addr!, text: r.text! };
+        });
+        const match: CompiledFunction = {
           program: e.program,
           root: e.root.configured,
           name: row.name as string,
           entry,
           size: row.size as number,
           signature: (row.signature as string) ?? null,
+          plate_comment: header("plate"),
+          repeatable_comment: header("repeatable"),
           calling_convention: (row.calling_convention as string) ?? null,
           noreturn: row.noreturn === 1,
           thunk_of: (row.thunk_of as string) ?? null,
@@ -223,11 +342,18 @@ class GhidraAdapter implements IndexedAdapter {
             .map((r) => ({ entry: r.callee, name: name(r.callee) })),
           data_refs: (db.prepare("SELECT from_addr, ref_type FROM function_refs WHERE entry = ? AND is_call = 0 ORDER BY from_addr").all(entry) as Record<string, unknown>[])
             .map((r) => ({ from: r.from_addr as string, type: r.ref_type as string })),
-          disassembly: query.context === 0
-            ? []
-            : (db.prepare("SELECT addr, text FROM instructions WHERE fn = ? ORDER BY addr_key LIMIT ?").all(entry, query.context) as Record<string, unknown>[])
-                .map((r) => ({ address: r.addr as string, text: r.text as string })),
-        });
+          disassembly,
+          comments_outside_disassembly: bodyComments.length - other.length - shown,
+        };
+        if (other.length) match.other_comments = other.map(({ address, kind, text }) => ({ address, kind, text }));
+        if (query.relatedComments) {
+          // What the function references: its instructions' reference targets and its callees.
+          const targets = db.prepare(
+            "SELECT DISTINCT r.to_addr AS address FROM instruction_refs r JOIN instructions i ON i.addr = r.addr WHERE i.fn = ? UNION SELECT callee FROM function_callees WHERE entry = ?",
+          ).all(entry, entry) as { address: string }[];
+          match.related_comments = places.related(targets.map((t) => t.address), inBody);
+        }
+        matches.push(match);
       }
     }
     return { matches, total, caveats: [...new Set(caveats)] };
@@ -289,7 +415,7 @@ class GhidraAdapter implements IndexedAdapter {
       caveats.push("An anonymous member has no name; its own members are in its `layout`, at offsets relative to this type.");
     }
     if (row.zero_length === 1) caveats.push("Ghidra reports this type as zero length.");
-    return {
+    const layout: CompiledTypeLayout = {
       program: e.program,
       root: e.root.configured,
       name: row.name as string,
@@ -297,12 +423,101 @@ class GhidraAdapter implements IndexedAdapter {
       kind: row.kind as string,
       size: row.size as number,
       align: (row.alignment as number) ?? null,
-      packing: row.explicit_packing === -1 ? null : (row.explicit_packing as number),
+      packing: row.explicit_packing === -1 ? null : ((row.explicit_packing as number) ?? null),
       source_archive: (row.source_archive as string) ?? null,
       description: (row.description as string) ?? null,
       fields,
       caveats,
     };
+    if (row.kind === "enum") {
+      layout.values = (e.index.db.prepare("SELECT name, value, comment FROM type_enum_values WHERE path = ? ORDER BY ordinal").all(path) as Record<string, string | null>[])
+        .map((v) => ({ name: v.name!, value: v.value!, comment: v.comment ?? null }));
+    }
+    if (row.kind === "typedef") {
+      const basePath = (row.base_type_path as string) ?? null;
+      layout.base_type = { name: (row.base_type as string) ?? null, path: basePath };
+      const base = basePath ? (e.index.db.prepare("SELECT * FROM types WHERE path = ?").get(basePath) as Record<string, unknown> | undefined) : undefined;
+      if (base && depth > 0 && !seen.has(basePath!)) layout.base_type.layout = this.layoutOf(e, base, depth - 1, new Set([...seen, path]));
+      else if (base && depth === 0) caveats.push(`The base type's own layout is not expanded here; ask for ${basePath} to see it.`);
+    }
+    return layout;
+  }
+
+  private async getData(query: { name?: string; address?: string; limit: number; maxBytes: number; relatedComments: boolean }): Promise<{ matches: CompiledData[]; total: number; caveats: string[] }> {
+    const exports = await this.exports();
+    const caveats = [...this.loadWarnings];
+    const matches: CompiledData[] = [];
+    let total = 0;
+    for (const e of exports) {
+      caveats.push(...this.caveatsFor(e), ...this.commentCaveats(e));
+      const db = e.index.db;
+      const places = new Places(db);
+      // By address: the labels there, or else the labels of the typed item containing it. By name: an
+      // exact match first, then names containing it, as function lookups do.
+      let rows: Record<string, unknown>[];
+      if (query.address !== undefined) {
+        const key = keyOf(query.address, "stackmap_get_data: 'address'");
+        const item = places.dataAt(key);
+        rows = item ? (db.prepare("SELECT * FROM data WHERE address_key = ? ORDER BY primary_label DESC, name").all(item.key) as Record<string, unknown>[]) : [];
+      } else if (query.name !== undefined) {
+        rows = db.prepare("SELECT * FROM data WHERE name = ? OR name LIKE ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, address_key, name").all(query.name, `%${query.name}%`, query.name) as Record<string, unknown>[];
+      } else throw new Error("stackmap_get_data needs 'name' or 'address'.");
+      total += rows.length;
+      if (rows.length === 0) {
+        const counts = e.index.meta.get("counts") as Record<string, number>;
+        caveats.push(
+          `${e.program}: no data label matches here. The data section holds every label not on an instruction; ` +
+            `${counts.labels_on_instructions} label(s) on instructions are code (stackmap_get_function), ` +
+            `${counts.labels_not_in_memory} are outside memory (external symbols), and ` +
+            `${counts.defined_data_without_label} defined data item(s) have no label, so none of those is listed.`,
+        );
+      }
+      for (const row of rows.slice(0, Math.max(0, query.limit - matches.length))) {
+        const lo = row.address_key as string;
+        const hi = (row.end_key as string | null) ?? lo;
+        const covers = (key: string) => key >= lo && key <= hi;
+        const other = (address: string) => {
+          const key = keyOf(address, "a referenced address in the export");
+          const data = places.dataAt(key);
+          return { function: places.functionAt(key), data: data ? { address: data.address, name: data.name } : null };
+        };
+        const refs = db.prepare("SELECT direction, from_addr, to_addr, ref_type FROM data_refs WHERE data_id = ? ORDER BY direction, from_key, to_key").all(row.id as number) as Record<string, string>[];
+        const to: DataReference[] = refs.filter((r) => r.direction === "to")
+          .map((r) => ({ from: r.from_addr!, to: r.to_addr!, type: r.ref_type!, via: "reference", ...other(r.from_addr!) }));
+        const from: DataReference[] = refs.filter((r) => r.direction === "from")
+          .map((r) => ({ from: r.from_addr!, to: r.to_addr!, type: r.ref_type!, via: "reference", ...other(r.to_addr!) }));
+        // Pointer words are stackmap's own scan for words holding a string's address, so they are
+        // labelled as such rather than as Ghidra references.
+        for (const hit of db.prepare("SELECT address, target, width FROM pointer_hits WHERE target = ? ORDER BY address_key").all(row.address as string) as Record<string, string | number>[]) {
+          to.push({ from: hit.address as string, to: hit.target as string, type: null, via: `pointer word (${hit.width} bytes)`, ...other(hit.address as string) });
+        }
+        for (const hit of db.prepare("SELECT address, target, width FROM pointer_hits WHERE address_key BETWEEN ? AND ? ORDER BY address_key").all(lo, hi) as Record<string, string | number>[]) {
+          from.push({ from: hit.address as string, to: hit.target as string, type: null, via: `pointer word (${hit.width} bytes)`, ...other(hit.target as string) });
+        }
+        const value = row.value === null ? null : cutUtf8(row.value as string, query.maxBytes);
+        const match: CompiledData = {
+          program: e.program,
+          root: e.root.configured,
+          name: row.name as string,
+          address: row.address as string,
+          primary: row.primary_label === 1,
+          source: row.source as string,
+          type: (row.type as string) ?? null,
+          type_path: (row.type_path as string) ?? null,
+          size: (row.size as number) ?? null,
+          inside: (row.inside as string) ?? null,
+          value: value?.value ?? null,
+          value_cut: value?.cut ?? null,
+          comments: places.comments(lo, hi).map(({ address, kind, text }) => ({ address, kind, text })),
+          references: { to, from },
+        };
+        if (query.relatedComments) {
+          match.related_comments = places.related([...to.map((r) => r.from), ...from.map((r) => r.to)], covers);
+        }
+        matches.push(match);
+      }
+    }
+    return { matches, total, caveats: [...new Set(caveats)] };
   }
 
   private async findRefs(query: { constant?: string; string?: string; limit: number; context: number }): Promise<{ hits: XrefHit[]; total: number; caveats: string[] }> {
