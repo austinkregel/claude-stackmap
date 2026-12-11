@@ -357,6 +357,7 @@ Lists the shipped schemas with their version, description, and JSON Schema:
 | `struct_field_list@2` | `{ name, size, align (null when unknown), fields: [{ name, offset, size, type, bit_offset?, bit_size?, layout? }] }`, with offsets and sizes in bytes |
 | `offset_table@1` | `{ subject, base, entries: [{ name, offset (hex string like "0x1A0"), size? }] }` |
 | `algorithm_params@1` | `{ algorithm, variant, site, params: [{ name, value (string, number, boolean, or null) }] }` |
+| `problem-report@1` | `{ kind (missing-file, bad-credential, tool-failed-silently, environment, or other), blocking (true when the work stopped, false when it carried on around it) }`, a problem with the task or its environment; the note's body says what happened and the evidence |
 
 A schema's shape changes only with a new version. A record written under another version, or one that
 no longer validates, is reported rather than read as current.
