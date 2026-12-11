@@ -146,6 +146,13 @@ if (sanity[0]?.matcher) {
     fetchers.every((t) => re.test(t)) && !readers.some((t) => re.test(t)),
     `${sanity[0].matcher}: missed ${fetchers.filter((t) => !re.test(t))}, matched ${readers.filter((t) => re.test(t))}`);
 }
+const planImport = entries.filter((e) => e.script === "plan-mode-import.mjs");
+check("plan-mode-import runs once, after a tool call, through hook-open", planImport.length === 1 && planImport[0].event === "PostToolUse" && planImport[0].wrapper === "hook-open", JSON.stringify(planImport));
+if (planImport[0]?.matcher) {
+  const re = new RegExp(planImport[0].matcher);
+  check("the plan-mode-import matcher matches ExitPlanMode exactly",
+    re.test("ExitPlanMode") && !["xExitPlanMode", "ExitPlanModeX", "EnterPlanMode", "mcp__x__ExitPlanMode"].some((t) => re.test(t)), planImport[0].matcher);
+}
 check("plan-store.mjs is a library, not a hook (never reads a payload)",!/readPayload/.test(read("scripts/plan-store.mjs")));
 
 console.log("\n-- launchers --");
