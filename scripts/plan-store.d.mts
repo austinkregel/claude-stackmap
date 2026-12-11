@@ -85,11 +85,29 @@ export class PlanStore {
 export function openStore(dir?: string): PlanStore;
 export function activePlan(store: PlanStore, sessionId: string): Plan | null;
 
+/** An approved plan-mode plan: its file, and the sha256 of the file's bytes when it was approved. */
+export interface PlanModeRef {
+  plan_file: string;
+  sha256: string;
+}
+
+export interface NotImported {
+  /** 1-based line of the checklist item in the plan file. */
+  line: number;
+  text: string;
+  reason: "checked" | "empty";
+}
+
+export function readPlanFile(planFile: string): { text: string; sha256: string };
+export function planModeTasks(text: string): { tasks: string[]; notImported: NotImported[] };
+
 export interface NewPlanArgs {
   title: string;
   projects?: string[];
   deliverable: Deliverable;
+  /** Never together with plan_mode, which reads the tasks from the plan file. */
   tasks?: string[];
+  plan_mode?: PlanModeRef;
 }
 
 export function createPlan(store: PlanStore, actor: Actor, args: NewPlanArgs, now?: Date): Plan;
