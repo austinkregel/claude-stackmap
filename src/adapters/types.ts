@@ -133,6 +133,11 @@ export interface StackAdapter {
    * (container + contextual + extension); pass kinds explicitly to include declaration edges.
    */
   resolutionTable(kinds?: EdgeKind[]): ResolutionEdge[];
+  /**
+   * Caveats about the whole resolution table: project-wide counts of what was read but could not be
+   * turned into edges. A table without them would read as complete.
+   */
+  tableCaveats(): string[];
   /** Cheap counts for `stackmap_indexes`. */
   stats(): AdapterStats;
 }
