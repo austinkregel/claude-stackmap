@@ -12,9 +12,12 @@ import type {
   DataLookup,
   DataReference,
   Detection,
+  FunctionIdentity,
   FunctionLookup,
+  FunctionSnapshot,
   IndexedAdapter,
   IndexRoot,
+  ProgramFunctions,
   RelatedComment,
   RootStats,
   TypeLayoutField,
@@ -23,7 +26,7 @@ import type {
   XrefSearch,
 } from "../types.js";
 import { keyOf } from "./address.js";
-import { exportFreshness, openIndex, type OpenIndex } from "./index-open.js";
+import { exportFreshness, indexMatches, openIndex, type OpenIndex } from "./index-open.js";
 import type { Freshness } from "./project.js";
 
 /**
@@ -142,17 +145,53 @@ function exportFiles(dir: string): string[] {
   return out;
 }
 
+const IDENTITY = "SELECT name, entry, source, hash FROM functions";
+
+/** One program's functions, read from its open index. */
+class OpenProgram implements ProgramFunctions {
+  constructor(private readonly e: LoadedExport) {}
+
+  get program() {
+    return this.e.program;
+  }
+  get root() {
+    return this.e.root;
+  }
+  get freshness() {
+    const fresh = exportFreshness(this.e.index.meta, this.e.path);
+    return fresh.state === "fresh" ? { state: fresh.state } : { state: fresh.state, reason: fresh.reason };
+  }
+  byName(name: string): FunctionIdentity[] {
+    return this.e.index.db.prepare(`${IDENTITY} WHERE name = ? ORDER BY entry_key`).all(name) as unknown as FunctionIdentity[];
+  }
+  byEntry(address: string): FunctionIdentity | null {
+    return (this.e.index.db.prepare(`${IDENTITY} WHERE entry_key = ?`).get(keyOf(address)) as unknown as FunctionIdentity | undefined) ?? null;
+  }
+  containing(address: string): FunctionIdentity | null {
+    const at = new Places(this.e.index.db).functionAt(keyOf(address));
+    return at ? this.byEntry(at.entry) : null;
+  }
+  byHash(hash: string, limit: number): { functions: FunctionIdentity[]; total: number } {
+    const db = this.e.index.db;
+    return {
+      functions: db.prepare(`${IDENTITY} WHERE hash = ? ORDER BY entry_key LIMIT ?`).all(hash, limit) as unknown as FunctionIdentity[],
+      total: (db.prepare("SELECT count(*) AS n FROM functions WHERE hash = ?").get(hash) as { n: number }).n,
+    };
+  }
+}
+
 class GhidraAdapter implements IndexedAdapter {
   readonly id = "ghidra" as const;
   readonly resolve = null;
   private loaded: LoadedExport[] | null = null;
   private loadWarnings: string[] = [];
+  private loading: Promise<LoadedExport[]> | null = null;
   private closed = false;
 
   constructor(private readonly cfg: IndexConfig, private readonly roots: IndexRoot[]) {}
 
   get functions(): FunctionLookup {
-    return { getFunction: (q) => this.getFunction(q) };
+    return { getFunction: (q) => this.getFunction(q), snapshot: () => this.snapshot() };
   }
   get types(): TypeLookup {
     return { getType: (q) => this.getType(q) };
@@ -175,36 +214,66 @@ class GhidraAdapter implements IndexedAdapter {
     if (this.closed) throw new Error(`stackmap: the Ghidra adapter for index "${this.cfg.name}" was closed, so it no longer answers lookups`);
   }
 
-  /** Open every export of every root once. Indexes are built here on first use. */
+  /** Every export file of every root as the disk has them now, and the projects that have none. */
+  private findExports(): { files: Array<{ root: IndexRoot; path: string }>; warnings: string[] } {
+    const files: Array<{ root: IndexRoot; path: string }> = [];
+    const warnings: string[] = [];
+    for (const root of this.roots) {
+      const projects = gprFiles(root.path);
+      if (projects.length === 0) warnings.push(`${root.kind} ${root.configured}: no .gpr file, so it is not a Ghidra project directory`);
+      for (const gpr of projects) {
+        const dir = join(root.path, `${basename(gpr, ".gpr")}${EXPORT_DIR_SUFFIX}`);
+        const found = exportFiles(dir);
+        if (found.length === 0) {
+          warnings.push(
+            `${root.kind} ${root.configured}: ${gpr} has no export in ${basename(dir)}/. ` +
+              `Run ghidra_scripts/StackmapExport.java on that project (read-only) to create one.`,
+          );
+        }
+        files.push(...found.map((path) => ({ root, path })));
+      }
+    }
+    return { files, warnings };
+  }
+
+  /**
+   * Every export, open. Indexes are built on first use, and everything is reopened when an export was
+   * added, removed, or rewritten since, so an answer never comes from an export that has been replaced.
+   * The old handles are closed first: Windows refuses to replace an index that is still open. Concurrent
+   * calls share one load, so neither leaks what the other opened.
+   */
   private async exports(): Promise<LoadedExport[]> {
     this.refuseIfClosed();
-    if (this.loaded) return this.loaded;
-    const loaded: LoadedExport[] = [];
-    const warnings: string[] = [];
+    if (this.loading) return this.loading;
+    const { files, warnings } = this.findExports();
+    if (this.loaded) {
+      const same = files.length === this.loaded.length && this.loaded.every((e, i) => e.path === files[i]!.path && indexMatches(e.index.meta, e.path));
+      if (same) {
+        this.loadWarnings = warnings;
+        return this.loaded;
+      }
+      for (const e of this.loaded) e.index.db.close();
+      this.loaded = null;
+    }
+    this.loading = this.load(files, warnings);
     try {
-      for (const root of this.roots) {
-        const projects = gprFiles(root.path);
-        if (projects.length === 0) warnings.push(`${root.kind} ${root.configured}: no .gpr file, so it is not a Ghidra project directory`);
-        for (const gpr of projects) {
-          const dir = join(root.path, `${basename(gpr, ".gpr")}${EXPORT_DIR_SUFFIX}`);
-          const files = exportFiles(dir);
-          if (files.length === 0) {
-            warnings.push(
-              `${root.kind} ${root.configured}: ${gpr} has no export in ${basename(dir)}/. ` +
-                `Run ghidra_scripts/StackmapExport.java on that project (read-only) to create one.`,
-            );
-            continue;
-          }
-          for (const path of files) {
-            const index = await openIndex(path);
-            const program = (index.meta.get("program") as { path?: string } | undefined)?.path;
-            if (typeof program !== "string") {
-              index.db.close();
-              throw new Error(`${path}: no program.path, so this export can't be attributed to a program`);
-            }
-            loaded.push({ root, file: relative(root.path, path), path, program, index });
-          }
+      return await this.loading;
+    } finally {
+      this.loading = null;
+    }
+  }
+
+  private async load(files: Array<{ root: IndexRoot; path: string }>, warnings: string[]): Promise<LoadedExport[]> {
+    const loaded: LoadedExport[] = [];
+    try {
+      for (const { root, path } of files) {
+        const index = await openIndex(path);
+        const program = (index.meta.get("program") as { path?: string } | undefined)?.path;
+        if (typeof program !== "string") {
+          index.db.close();
+          throw new Error(`${path}: no program.path, so this export can't be attributed to a program`);
         }
+        loaded.push({ root, file: relative(root.path, path), path, program, index });
       }
     } catch (err) {
       // A load that fails part-way must not leave the indexes it already opened held open.
@@ -271,6 +340,11 @@ class GhidraAdapter implements IndexedAdapter {
     };
   }
 
+  private async snapshot(): Promise<FunctionSnapshot> {
+    const exports = await this.exports();
+    return { roots: this.roots, programs: exports.map((e) => new OpenProgram(e)), warnings: this.loadWarnings };
+  }
+
   private async getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }> {
     const exports = await this.exports();
     const caveats = [...this.loadWarnings];
@@ -325,13 +399,14 @@ class GhidraAdapter implements IndexedAdapter {
           name: row.name as string,
           entry,
           size: row.size as number,
+          hash: row.hash as string | null,
           signature: (row.signature as string) ?? null,
           plate_comment: header("plate"),
           repeatable_comment: header("repeatable"),
           calling_convention: (row.calling_convention as string) ?? null,
           noreturn: row.noreturn === 1,
           thunk_of: (row.thunk_of as string) ?? null,
-          source: (row.source as string) ?? null,
+          source: row.source as string,
           decompile: row.decompile as string,
           decompile_error: (row.decompile_error as string) ?? null,
           pseudocode: (row.pseudocode as string) ?? null,
