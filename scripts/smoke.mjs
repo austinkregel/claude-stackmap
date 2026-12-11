@@ -3,18 +3,21 @@
  * End-to-end suite: starts the built server over stdio against Laravel fixtures and a temporary
  * config, and calls every tool, checking what comes back, including the failure paths: a project
  * with an alias root, a query scoped to two projects, a duplicate project name, adding a project,
- * typed notes, and a notes directory changed mid-session.
+ * typed notes, a notes directory changed mid-session, and a plan-mode import through the real hook chain
+ * (the plan-mode-import hook, the plan-identity stamp, the server).
  * A second server runs with no config at all. Needs `npm run build`; never reads the real config or
  * notes.
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import crossSpawn from "cross-spawn";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const entry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
+const entry = join(scriptsDir, "..", "dist", "index.js");
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "stackmap-smoke-")));
 const repo = join(sandbox, "app-repo");
 const pkg = join(sandbox, "pkg-repo");
@@ -435,6 +438,77 @@ try {
       check("plan_list under an unknown plan is an error, not an empty list", r.isError && /no plan "no-such-plan"/.test(r.text), r.show);
       r = await call("plan_list", { ...as(me), sort: "id" });
       check("an undeclared plan_list argument is an error", r.isError && /unknown argument "sort"/.test(r.text), r.show);
+
+      console.log("\n-- plan-mode import: hook, stamp, server --");
+      {
+        // The real chain: the PostToolUse hook's instructions, the plan-identity stamp through the
+        // guard launcher, then the server. Arguments are parsed from the hook's own text.
+        const hookEnv = { ...process.env, STACKMAP_CONFIG: configPath, HOME: home, USERPROFILE: home };
+        const runHook = (launcher, script, input) => {
+          const res = crossSpawn.sync(join(scriptsDir, launcher), [script], { input: JSON.stringify(input), encoding: "utf8", env: hookEnv });
+          let parsed = null;
+          try {
+            parsed = JSON.parse(res.stdout);
+          } catch {
+            // reported by the checks below
+          }
+          return { status: res.status, out: parsed, raw: `${res.stdout}${res.stderr}`.slice(0, 400) };
+        };
+        const session = { session_id: "import-session", cwd: repo, transcript_path: join(sandbox, "t.jsonl") };
+        /** ExitPlanMode's PostToolUse hook for this plan file, and the plan_create arguments it gives. */
+        const approve = (planFile, sessionId = session.session_id) => {
+          const text = readFileSync(planFile, "utf8");
+          const h = runHook("hook-open", "plan-mode-import.mjs", { ...session, session_id: sessionId, hook_event_name: "PostToolUse", tool_name: "ExitPlanMode", tool_input: {}, tool_response: { plan: text, filePath: planFile, isAgent: false } });
+          const context = h.out?.hookSpecificOutput?.additionalContext ?? "";
+          const line = context.split("\n").find((l) => l.startsWith("{"));
+          return { h, context, args: line ? JSON.parse(line) : null };
+        };
+        /** plan-identity's stamp on a plan_create call, then the server's answer. */
+        const stampedCreate = async (args) => {
+          const s = runHook("guard", "plan-identity.mjs", { ...session, hook_event_name: "PreToolUse", tool_name: "mcp__plugin_stackmap_stackmap__plan_create", tool_input: args });
+          const input = s.out?.hookSpecificOutput?.updatedInput;
+          check("plan-identity stamps the plan_create call", s.status === 0 && input?._stackmap?.session_id === "import-session", s.raw);
+          return call("plan_create", input ?? args);
+        };
+
+        const rootFile = join(sandbox, "approved-root.md");
+        writeFileSync(rootFile, "# Payments v2\n\n- [x] spike done\n- [ ] add the refund endpoint\n  - with idempotency keys\n- [ ] add tests\n");
+        let a = approve(rootFile);
+        check("the hook offers a root import with the plan file and its sha256", a.h.status === 0 && a.args?.plan_mode?.plan_file === rootFile && /^[0-9a-f]{64}$/.test(a.args?.plan_mode?.sha256 ?? "") && a.args.from_task === undefined, a.h.raw);
+        r = await stampedCreate({ ...a.args, title: "Payments v2", deliverable: { kind: "in-place" } });
+        const importedId = r.body?.created;
+        check("plan_create with plan_mode imports the checklist as tasks", Boolean(importedId) && JSON.stringify(r.body.plan.tasks.map((t) => t.text)) === JSON.stringify(["add the refund endpoint\n- with idempotency keys", "add tests"]), r.show);
+        check("…records the source as plan-mode with one revision", r.body?.plan?.source?.kind === "plan-mode" && r.body.plan.source.revisions.length === 1 && r.body.plan.source.revisions[0].sha256 === a.args.plan_mode.sha256 && r.body.plan.source.revisions[0].plan_file === rootFile, r.show);
+        check("…and lists the checked item as not imported", JSON.stringify(r.body?.notImported) === JSON.stringify([{ line: 3, text: "spike done", reason: "checked" }]), r.show);
+        check("…owned by the stamped session", r.body?.plan?.owner?.session_id === "import-session", r.show);
+
+        r = await call("plan_update_task", { _stackmap: { ...me, session_id: "import-session" }, id: importedId, task: "t1", state: "doing" });
+        const childFile = join(sandbox, "approved-child.md");
+        writeFileSync(childFile, "Refunds need a ledger change first.\n\n- [ ] add the ledger column\n");
+        a = approve(childFile);
+        check("with one doing task, the hook offers a child import at that task", a.args?.from_task === "t1" && a.context.includes(`child of the active plan "${importedId}" at its doing task t1`), a.context);
+        r = await stampedCreate({ ...a.args, title: "Ledger column", deliverable: { kind: "in-place" } });
+        check("the import becomes a child of the doing task, and the parent is paused there", r.body?.plan?.parent?.plan === importedId && r.body.plan.parent.task === "t1" && r.body?.paused?.id === importedId && r.body.plan.tasks[0].text === "add the ledger column", r.show);
+
+        const staleFile = join(sandbox, "approved-stale.md");
+        writeFileSync(staleFile, "- [ ] first version\n");
+        a = approve(staleFile, "import-stale");
+        check("a session with no active plan gets a root import", a.args !== null && a.args.from_task === undefined, a.context);
+        writeFileSync(staleFile, "- [ ] overwritten by plan mode again\n");
+        r = await call("plan_create", { _stackmap: { ...me, session_id: "import-stale" }, ...a.args, title: "Stale", deliverable: { kind: "in-place" } });
+        check("a plan file overwritten since approval is refused, naming both hashes", r.isError && r.text.includes(`approved ${a.args.plan_mode.sha256}`) && /has changed since the plan was approved \(sha256 now [0-9a-f]{64}/.test(r.text), r.show);
+        r = await call("plan_create", { _stackmap: { ...me, session_id: "import-stale" }, title: "Both", deliverable: { kind: "in-place" }, tasks: ["x"], plan_mode: { plan_file: rootFile, sha256: "0".repeat(64) } });
+        check("tasks with plan_mode is refused", r.isError && /'tasks' can't be given with 'plan_mode'/.test(r.text), r.show);
+        for (const [label, value] of [
+          ["a string", "plan.md"],
+          ["an extra key", { plan_file: rootFile, sha256: "0".repeat(64), text: "x" }],
+          ["a relative plan_file", { plan_file: "plan.md", sha256: "0".repeat(64) }],
+          ["a short sha256", { plan_file: rootFile, sha256: "abc" }],
+        ]) {
+          r = await call("plan_create", { _stackmap: { ...me, session_id: "import-stale" }, title: "Bad", deliverable: { kind: "in-place" }, plan_mode: value });
+          check(`plan_mode as ${label} is an error showing the value`, r.isError && r.text.includes(`'plan_mode' must be {"plan_file": "<absolute path>", "sha256": "<64 hex digits>"}, got ${JSON.stringify(value)}`), r.show);
+        }
+      }
 
       writeFileSync(join(config.plans.dir, "broken.json"), "{nope");
       r = await call("plan_status", as(other));
