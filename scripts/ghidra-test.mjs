@@ -707,11 +707,20 @@ try {
     const game = ghidraRoot("game", { "game.exe": original });
     const extra = ghidraRoot("addon", { "game.exe": original, "addon.dll": original });
     const gameFile = join(game.location, "game.stackmap", "game.exe.json");
-    /** Export the game again, as Ghidra would: a new file renamed over the old one. */
-    const reexport = (overrides, extraFields = {}) => {
-      const value = { ...JSON.parse(readFileSync(gameFile, "utf8")), ...overrides, ...extraFields, export_seconds: Math.random() };
-      writeFileSync(`${gameFile}.tmp`, JSON.stringify(value));
+    /**
+     * Put a new version of the game's export in place. Its time always moves on: a new export is told by its
+     * time and size, and two written within one clock tick could share both, which real ones can't.
+     */
+    let exports = 0;
+    const replaceExport = (text) => {
+      writeFileSync(`${gameFile}.tmp`, text);
+      const time = new Date(Date.now() + ++exports * 5000);
+      utimesSync(`${gameFile}.tmp`, time, time);
       renameSync(`${gameFile}.tmp`, gameFile);
+    };
+    /** Export the game again, as Ghidra would: a new file renamed over the old one. */
+    const reexport = (overrides) => {
+      replaceExport(JSON.stringify({ ...JSON.parse(readFileSync(gameFile, "utf8")), ...overrides, export_seconds: 2.5 }));
     };
     const gameRoots = [
       { kind: "root", configured: game.location, path: game.location, include: null, exclude: null },
@@ -837,10 +846,10 @@ try {
       rmSync(gameFile);
       d = (await drift("user"))[0];
       check("a program whose export is gone is 'unresolved', saying which export is missing", d.state === "unresolved" && /no export of \/game\.exe in .*game\.gpr has no export in game\.stackmap/.test(d.reason), JSON.stringify(d));
-      writeFileSync(gameFile, text.replace(`"format_version":${FORMAT_VERSION}`, `"format_version":${FORMAT_VERSION - 1}`));
+      replaceExport(text.replace(`"format_version":${FORMAT_VERSION}`, `"format_version":${FORMAT_VERSION - 1}`));
       d = (await drift("user"))[0];
       check("an export that can't be read is 'unresolved', with the reason", d.state === "unresolved" && new RegExp(`format_version is ${FORMAT_VERSION - 1}`).test(d.reason), JSON.stringify(d));
-      writeFileSync(gameFile, text);
+      replaceExport(text);
       check("…and it is compared again once it can be", (await drift("user"))[0].state === "unchanged", JSON.stringify(await drift("user")));
     } finally {
       notes.close();
