@@ -68,6 +68,7 @@ class GhidraAdapter implements IndexedAdapter {
   readonly resolve = null;
   private loaded: LoadedExport[] | null = null;
   private loadWarnings: string[] = [];
+  private closed = false;
 
   constructor(private readonly cfg: IndexConfig, private readonly roots: IndexRoot[]) {}
 
@@ -81,31 +82,57 @@ class GhidraAdapter implements IndexedAdapter {
     return { findRefs: (q) => this.findRefs(q) };
   }
 
+  /** Close every index this adapter opened. Lookups after this are refused. */
+  close(): void {
+    this.closed = true;
+    for (const e of this.loaded ?? []) e.index.db.close();
+    this.loaded = null;
+  }
+
+  private refuseIfClosed() {
+    if (this.closed) throw new Error(`stackmap: the Ghidra adapter for index "${this.cfg.name}" was closed, so it no longer answers lookups`);
+  }
+
   /** Open every export of every root once. Indexes are built here on first use. */
   private async exports(): Promise<LoadedExport[]> {
+    this.refuseIfClosed();
     if (this.loaded) return this.loaded;
     const loaded: LoadedExport[] = [];
     const warnings: string[] = [];
-    for (const root of this.roots) {
-      const projects = gprFiles(root.path);
-      if (projects.length === 0) warnings.push(`${root.kind} ${root.configured}: no .gpr file, so it is not a Ghidra project directory`);
-      for (const gpr of projects) {
-        const dir = join(root.path, `${basename(gpr, ".gpr")}${EXPORT_DIR_SUFFIX}`);
-        const files = exportFiles(dir);
-        if (files.length === 0) {
-          warnings.push(
-            `${root.kind} ${root.configured}: ${gpr} has no export in ${basename(dir)}/. ` +
-              `Run ghidra_scripts/StackmapExport.java on that project (read-only) to create one.`,
-          );
-          continue;
-        }
-        for (const path of files) {
-          const index = await openIndex(path);
-          const program = (index.meta.get("program") as { path?: string } | undefined)?.path;
-          if (typeof program !== "string") throw new Error(`${path}: no program.path, so this export can't be attributed to a program`);
-          loaded.push({ root, file: relative(root.path, path), path, program, index });
+    try {
+      for (const root of this.roots) {
+        const projects = gprFiles(root.path);
+        if (projects.length === 0) warnings.push(`${root.kind} ${root.configured}: no .gpr file, so it is not a Ghidra project directory`);
+        for (const gpr of projects) {
+          const dir = join(root.path, `${basename(gpr, ".gpr")}${EXPORT_DIR_SUFFIX}`);
+          const files = exportFiles(dir);
+          if (files.length === 0) {
+            warnings.push(
+              `${root.kind} ${root.configured}: ${gpr} has no export in ${basename(dir)}/. ` +
+                `Run ghidra_scripts/StackmapExport.java on that project (read-only) to create one.`,
+            );
+            continue;
+          }
+          for (const path of files) {
+            const index = await openIndex(path);
+            const program = (index.meta.get("program") as { path?: string } | undefined)?.path;
+            if (typeof program !== "string") {
+              index.db.close();
+              throw new Error(`${path}: no program.path, so this export can't be attributed to a program`);
+            }
+            loaded.push({ root, file: relative(root.path, path), path, program, index });
+          }
         }
       }
+    } catch (err) {
+      // A load that fails part-way must not leave the indexes it already opened held open.
+      for (const e of loaded) e.index.db.close();
+      throw err;
+    }
+    // close() may have run while the indexes were being opened or built.
+    if (this.closed) {
+      for (const e of loaded) e.index.db.close();
+      this.refuseIfClosed();
     }
     this.loadWarnings = warnings;
     this.loaded = loaded;
