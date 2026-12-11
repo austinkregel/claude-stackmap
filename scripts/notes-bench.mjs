@@ -23,25 +23,26 @@ for (const N of [100, 1000, 5000]) {
   try {
     for (let i = 0; i < N; i++) {
       writeFileSync(join(dir, `note-${i}.md`),
-        `---\nid: "note-${i}"\ntitle: "${sentence(6)}"\nstatus: current\ncreated: "2026-01-01T00:00:00Z"\n` +
+        `---\nformat: 3\nid: "note-${i}"\ntitle: "${sentence(6)}"\nstatus: "current"\ncreated: "2026-01-01T00:00:00Z"\n` +
         `verified_on: null\nrepo: null\ntags: [${JSON.stringify(WORDS[rnd(WORDS.length)])}]\n` +
-        `supersedes: []\nsuperseded_by: []\nfiles:\n---\n\n${sentence(180)}\n`);
+        `supersedes: []\nsuperseded_by: []\nfiles:\nfunctions:\n---\n\n${sentence(180)}\n`);
     }
     // A planted target with a distinctive term that appears nowhere else.
     writeFileSync(join(dir, "target.md"),
-      `---\nid: "target"\ntitle: "Amortization rounding uses bankers rounding"\nstatus: current\n` +
+      `---\nformat: 3\nid: "target"\ntitle: "Amortization rounding uses bankers rounding"\nstatus: "current"\n` +
       `created: "2026-01-01T00:00:00Z"\nverified_on: null\nrepo: null\ntags: ["amortization"]\n` +
-      `supersedes: []\nsuperseded_by: []\nfiles:\n---\n\nThe amortization schedule rounds half-to-even, not half-up.\n`);
+      `supersedes: []\nsuperseded_by: []\nfiles:\nfunctions:\n---\n\nThe amortization schedule rounds half-to-even, not half-up.\n`);
 
     const store = new NoteStore(dir);
     // These notes stamp no files, so no project roots are needed to resolve drift.
     const noRoots = () => ({ roots: null, reason: "the benchmark configures no project" });
+    const noFunctions = () => ({ index: null, reason: "the benchmark configures no project" });
     const t0 = process.hrtime.bigint();
-    const cold = noteSearch(store, { query: "amortization rounding", limit: 5 }, noRoots);
+    const cold = noteSearch(store, { query: "amortization rounding", limit: 5 }, noRoots, noFunctions);
     const coldMs = Number(process.hrtime.bigint() - t0) / 1e6;
 
     const t1 = process.hrtime.bigint();
-    for (let i = 0; i < 10; i++) noteSearch(store, { query: "amortization rounding", limit: 5 }, noRoots);
+    for (let i = 0; i < 10; i++) noteSearch(store, { query: "amortization rounding", limit: 5 }, noRoots, noFunctions);
     const warmMs = Number(process.hrtime.bigint() - t1) / 1e6 / 10;
 
     console.log(`\nN=${N + 1} notes`);
