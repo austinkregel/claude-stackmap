@@ -10,7 +10,8 @@
             "args": [
               "guard.mjs"
             ],
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           },
           {
             "type": "command",
@@ -18,7 +19,8 @@
             "args": [
               "no-truncate.mjs"
             ],
-            "timeout": 10
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -31,7 +33,8 @@
             "args": [
               "plan-identity.mjs"
             ],
-            "timeout": 10
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -44,7 +47,8 @@
             "args": [
               "no-suppress.mjs"
             ],
-            "timeout": 10
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       }
