@@ -74,7 +74,43 @@ function exportObject(overrides = {}) {
         { name: "magic", offset: 0, size: 4, type: "uint", type_path: "/uint", comment: null },
         { name: null, offset: 4, size: 4, type: "Inner", type_path: "/p.pdb/Header/Inner", comment: "anonymous union" },
       ],
+    }, {
+      // Values are decimal strings, so the largest 64-bit one survives exactly.
+      path: "/p.pdb/Palette", name: "Palette", kind: "enum", size: 8, alignment: 8, description: "palette index", source_archive: "p.exe",
+      values: [{ name: "RED", value: "0", comment: null }, { name: "GREEN", value: "1", comment: "the default" }, { name: "PAL_MAX", value: "9223372036854775807", comment: null }],
+    }, {
+      path: "/p.pdb/HeaderAlias", name: "HeaderAlias", kind: "typedef", size: 8, alignment: 4, description: null, source_archive: "p.exe",
+      base_type: "Header", base_type_path: "/p.pdb/Header",
     }],
+    data: [
+      // A label on bytes Ghidra hasn't typed, which the string scan and the pointer scan both reach.
+      { address: "0x402000", name: "s_VZ.WAD_00402000", primary: true, source: "DEFAULT", type: null, type_path: null, size: null, inside: null, value: null,
+        refs_to: [["0x401001", "0x402000", "READ"]], refs_from: [] },
+      { address: "0x404000", name: "g_callback", primary: true, source: "USER_DEFINED", type: "pointer", type_path: "/pointer", size: 4, inside: null, value: "FUN_00401000",
+        refs_to: [["0x404010", "0x404000", "DATA"]], refs_from: [["0x404000", "0x401000", "DATA"]] },
+      { address: "0x404010", name: "g_table", primary: true, source: "USER_DEFINED", type: "pointer[2]", type_path: "/pointer[2]", size: 8, inside: null, value: "{g_callback, g_note}",
+        refs_to: [], refs_from: [["0x404010", "0x404000", "DATA"], ["0x404014", "0x404020", "DATA"]] },
+      { address: "0x404014", name: "g_table_second", primary: true, source: "USER_DEFINED", type: null, type_path: null, size: null, inside: "0x404010", value: null, refs_to: [], refs_from: [] },
+      { address: "0x404020", name: "g_note", primary: true, source: "USER_DEFINED", type: null, type_path: null, size: null, inside: null, value: null,
+        refs_to: [["0x404014", "0x404020", "DATA"]], refs_from: [] },
+      // 401 bytes of UTF-8: the default 256-byte cut lands in the middle of a two-byte character.
+      { address: "0x404100", name: "g_credits", primary: true, source: "USER_DEFINED", type: "char[401]", type_path: "/char[401]", size: 401, inside: null, value: `x${"\u00e9".repeat(200)}`,
+        refs_to: [], refs_from: [] },
+    ],
+    comments: [
+      { address: "0x401000", kind: "plate", text: "Loads the archive." },
+      { address: "0x401000", kind: "post", text: "prologue done" },
+      { address: "0x401001", kind: "pre", text: "check the magic" },
+      { address: "0x401001", kind: "eol", text: "416 is the header size" },
+      // No instruction of the fixture is here, as with a jump table inside a body.
+      { address: "0x40100e", kind: "post", text: "jump table for the loader" },
+      { address: "0x401200", kind: "plate", text: "Frees the buffer." },
+      { address: "0x402000", kind: "repeatable", text: "the archive every level loads" },
+      { address: "0x404010", kind: "eol", text: "two handlers" },
+      { address: "0x404014", kind: "pre", text: "second handler" },
+      // An external function's entry is outside memory, in its own address space.
+      { address: "EXTERNAL::0x1", kind: "plate", text: "imported from the loader" },
+    ],
     instructions: [
       ["0x401000", "0x401000", "PUSH EBP", [], []],
       ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], [["0x402000", "READ"]]],
@@ -83,9 +119,12 @@ function exportObject(overrides = {}) {
       name: "FUN_00401000", entry: "0x401000", size: 16, body: [["0x401000", "0x40100f"]],
       signature: "undefined FUN_00401000()", calling_convention: "unknown", noreturn: false, thunk_of: null,
       source: "DEFAULT", refs_to: [["0x401500", "0x401400", "UNCONDITIONAL_CALL", true], ["0x404000", null, "DATA", false]],
-      callees: ["0x401200"], computed_calls_unresolved: 1, decompile: "ok", pseudocode: "void FUN_00401000(void)\n{\n  return;\n}\n",
+      callees: ["0x401200", "EXTERNAL::0x1"], computed_calls_unresolved: 1, decompile: "ok", pseudocode: "void FUN_00401000(void)\n{\n  return;\n}\n",
     }],
-    counts: { functions: 1, function_bytes: 16, decompiled: 1, decompile_failed: 0, decompile_timeout: 0 },
+    counts: {
+      data_labels: 6, labels_on_instructions: 3, labels_not_in_memory: 1, defined_data_without_label: 2, comments: 10, comment_addresses_not_exported: 2,
+      functions: 1, function_bytes: 16, decompiled: 1, decompile_failed: 0, decompile_timeout: 0,
+    },
     export_seconds: 1.5,
     ...overrides,
   };
@@ -108,7 +147,7 @@ try {
       values.map(([k]) => k).join() === "format_version,exporter,project,program_database,program,undefined_string_min_length,pointer_scan,counts,export_seconds",
       values.map(([k]) => k).join());
     check("every array section is handed over element by element",
-      JSON.stringify(elements.reduce((acc, [k]) => ({ ...acc, [k]: (acc[k] ?? 0) + 1 }), {})) === '{"memory_blocks":1,"strings":2,"pointer_hits":1,"types":1,"instructions":2,"functions":1}',
+      JSON.stringify(elements.reduce((acc, [k]) => ({ ...acc, [k]: (acc[k] ?? 0) + 1 }), {})) === '{"memory_blocks":1,"strings":2,"pointer_hits":1,"types":3,"data":6,"comments":10,"instructions":2,"functions":1}',
       JSON.stringify(elements.map(([k, i]) => `${k}[${i}]`)));
     check("each key of the export is either a value key or a row section",
       [...new Set([...values.map(([k]) => k), ...elements.map(([k]) => k)])].every((k) => VALUE_KEYS.includes(k) || ROW_SECTIONS.includes(k)));
@@ -139,7 +178,7 @@ try {
   {
     const path = writeExport("index", exportObject());
     const built = await buildIndex(path, join(sandbox, "index.sqlite"));
-    check("every row is counted per section", JSON.stringify(built.rows) === '{"memory_blocks":1,"strings":2,"pointer_hits":1,"types":1,"instructions":2,"functions":1}', JSON.stringify(built.rows));
+    check("every row is counted per section", JSON.stringify(built.rows) === '{"memory_blocks":1,"strings":2,"pointer_hits":1,"types":3,"data":6,"comments":10,"instructions":2,"functions":1}', JSON.stringify(built.rows));
     const db = new DatabaseSync(join(sandbox, "index.sqlite"), { readOnly: true });
     const one = (sql, ...args) => db.prepare(sql).get(...args);
     const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -165,6 +204,22 @@ try {
       JSON.stringify(all("SELECT ordinal, name, offset, type_path FROM type_fields WHERE path = ? ORDER BY ordinal", "/p.pdb/Header")) ===
         '[{"ordinal":0,"name":"magic","offset":0,"type_path":"/uint"},{"ordinal":1,"name":null,"offset":4,"type_path":"/p.pdb/Header/Inner"}]',
       JSON.stringify(all("SELECT ordinal, name FROM type_fields")));
+    check("an enum's values keep their names, order, exact value and comment",
+      JSON.stringify(all("SELECT name, value, comment FROM type_enum_values WHERE path = ? ORDER BY ordinal", "/p.pdb/Palette")) ===
+        '[{"name":"RED","value":"0","comment":null},{"name":"GREEN","value":"1","comment":"the default"},{"name":"PAL_MAX","value":"9223372036854775807","comment":null}]',
+      JSON.stringify(all("SELECT * FROM type_enum_values")));
+    check("a typedef keeps the type it names", one("SELECT base_type_path FROM types WHERE path = ?", "/p.pdb/HeaderAlias").base_type_path === "/p.pdb/Header");
+    check("every comment kind is stored at its own address",
+      JSON.stringify(all("SELECT address, kind FROM comments ORDER BY rowid").map((c) => `${c.address} ${c.kind}`)) ===
+        '["0x401000 plate","0x401000 post","0x401001 pre","0x401001 eol","0x40100e post","0x401200 plate","0x402000 repeatable","0x404010 eol","0x404014 pre","EXTERNAL::0x1 plate"]',
+      JSON.stringify(all("SELECT address, kind FROM comments")));
+    check("a typed data item's end is the last byte it covers", one("SELECT end_key FROM data WHERE name = ?", "g_table").end_key === ":0000000000404017", JSON.stringify(one("SELECT end_key FROM data WHERE name = ?", "g_table")));
+    check("a label on untyped bytes has no type, size, value or end",
+      JSON.stringify(one("SELECT type, size, value, end_key FROM data WHERE name = ?", "g_note")) === '{"type":null,"size":null,"value":null,"end_key":null}', JSON.stringify(one("SELECT * FROM data WHERE name = ?", "g_note")));
+    check("references to and from a data item are stored apart",
+      JSON.stringify(all("SELECT r.direction, r.from_addr, r.to_addr FROM data_refs r JOIN data d ON d.id = r.data_id WHERE d.name = ? ORDER BY r.from_addr", "g_callback")) ===
+        '[{"direction":"from","from_addr":"0x404000","to_addr":"0x401000"},{"direction":"to","from_addr":"0x404010","to_addr":"0x404000"}]',
+      JSON.stringify(all("SELECT * FROM data_refs")));
     check("a memory block keeps its permissions", one("SELECT execute, write FROM memory_blocks").execute === 1 && one("SELECT write FROM memory_blocks").write === 0);
     const meta = new Map(all("SELECT key, value FROM meta").map((r) => [r.key, r.value]));
     check("the export's own sections are kept in meta", JSON.parse(meta.get("program")).language === "x86:LE:32:default" && JSON.parse(meta.get("counts")).functions === 1);
@@ -175,7 +230,7 @@ try {
   console.log("\n-- exports the index refuses --");
   {
     let r = await rejects(() => buildIndex(writeExport("oldformat", exportObject({ format_version: FORMAT_VERSION - 1 })), join(sandbox, "old.sqlite")), new RegExp(`format_version is ${FORMAT_VERSION - 1}, but this stackmap reads ${FORMAT_VERSION}`));
-    check("an export of another format version is refused, naming both", r.ok, r.detail);
+    check("an export of the previous format version is refused, naming both", r.ok, r.detail);
     r = await rejects(() => buildIndex(writeExport("noformat", { program: {} }), join(sandbox, "noformat.sqlite")), /no format_version/);
     check("a file with no format_version is refused", r.ok, r.detail);
     r = await rejects(() => buildIndex(writeExport("unknownkey", { ...exportObject(), surprise: 1 }), join(sandbox, "unknownkey.sqlite")), /unknown top-level key "surprise"/);
@@ -190,7 +245,23 @@ try {
     delete missing.functions[0].refs_to;
     r = await rejects(() => buildIndex(writeExport("missingfield", missing), join(sandbox, "missingfield.sqlite")), /functions\[0\]\.refs_to: expected an array/);
     check("a missing field is refused, naming it", r.ok, r.detail);
-    check("a refused build leaves no index behind", !["old.sqlite", "noformat.sqlite", "unknownkey.sqlite", "unknownsection.sqlite", "wrongtype.sqlite", "missingfield.sqlite"].some((f) => {
+    // An empty section and a missing one must not read alike: "no comments" is not "comments unread".
+    const { comments: _comments, ...withoutComments } = exportObject();
+    r = await rejects(() => buildIndex(writeExport("missingsection", withoutComments), join(sandbox, "missingsection.sqlite")), new RegExp(`missing "comments"; every format ${FORMAT_VERSION} export has them`));
+    check("a missing section is refused, naming it", r.ok, r.detail);
+    r = await rejects(() => buildIndex(writeExport("badkind", exportObject({ comments: [{ address: "0x401000", kind: "offcut", text: "x" }] })), join(sandbox, "badkind.sqlite")), /comments\[0\]\.kind: expected one of plate, pre, eol, post, repeatable, got "offcut"/);
+    check("a comment of an unknown kind is refused, naming the row", r.ok, r.detail);
+    const halfTyped = exportObject();
+    halfTyped.data = [{ ...halfTyped.data[0], size: 4 }];
+    r = await rejects(() => buildIndex(writeExport("halftyped", halfTyped), join(sandbox, "halftyped.sqlite")), /data\[0\]: a label with no type must have no type_path, size or value/);
+    check("an untyped label with a size is refused", r.ok, r.detail);
+    const badEnum = exportObject();
+    badEnum.types = [{ ...badEnum.types[1], values: [{ name: "X", value: 1, comment: null }] }];
+    r = await rejects(() => buildIndex(writeExport("badenum", badEnum), join(sandbox, "badenum.sqlite")), /types\[0\]\.values\[\]\.value: expected a string, got 1/);
+    check("an enum value that isn't a decimal string is refused", r.ok, r.detail);
+    r = await rejects(() => buildIndex(writeExport("badcounts", exportObject({ counts: { functions: 1 } })), join(sandbox, "badcounts.sqlite")), /counts\.data_labels: expected an integer/);
+    check("counts that leave a counter out are refused, naming it", r.ok, r.detail);
+    check("a refused build leaves no index behind", !["old.sqlite", "noformat.sqlite", "unknownkey.sqlite", "unknownsection.sqlite", "wrongtype.sqlite", "missingfield.sqlite", "missingsection.sqlite", "badkind.sqlite", "halftyped.sqlite", "badenum.sqlite", "badcounts.sqlite"].some((f) => {
       try {
         statSync(join(sandbox, f));
         return true;
@@ -301,6 +372,8 @@ try {
       "two.elf": {
         // No types and no debug-info loader: the case a type lookup must report rather than answer empty.
         types: [],
+        data: [],
+        comments: [],
         program: { info: { Analyzed: "true" } },
         strings: [{ address: "0x500000", value: "SHARED.WAD", length: 11, type: null, defined: false }],
         pointer_hits: [{ address: "0x600000", target: "0x500000", width: 4 }],
@@ -323,22 +396,48 @@ try {
       { kind: "alias", configured: "~/extra", path: alias.location, include: null, exclude: null },
     ];
     const adapter = ghidraFactory.create(cfg, roots);
-    check("a Ghidra index provides functions, types and xref, but not symbol resolution",
-      adapter.resolve === null && Boolean(adapter.functions) && Boolean(adapter.types) && Boolean(adapter.xref));
+    check("a Ghidra index provides functions, types, xref and data, but not symbol resolution",
+      adapter.resolve === null && Boolean(adapter.functions) && Boolean(adapter.types) && Boolean(adapter.xref) && Boolean(adapter.data));
 
-    const fn = await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 2 });
+    const fn = await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 2, relatedComments: false });
     check("a function is found by name, naming its program and root", fn.matches.length === 1 && fn.matches[0].program === "/one.exe" && fn.matches[0].root === main.location, JSON.stringify(fn.matches.map((m) => [m.program, m.name])));
     check("…with its callers and callees resolved to names where the export knows them",
-      JSON.stringify(fn.matches[0].callers) === '[{"from":"0x401500","function":"0x401400","name":null}]' && JSON.stringify(fn.matches[0].callees) === '[{"entry":"0x401200","name":null}]',
+      JSON.stringify(fn.matches[0].callers) === '[{"from":"0x401500","function":"0x401400","name":null}]' && JSON.stringify(fn.matches[0].callees) === '[{"entry":"0x401200","name":null},{"entry":"EXTERNAL::0x1","name":null}]',
       JSON.stringify([fn.matches[0].callers, fn.matches[0].callees]));
     check("…its data references apart from its calls", JSON.stringify(fn.matches[0].data_refs) === '[{"from":"0x404000","type":"DATA"}]', JSON.stringify(fn.matches[0].data_refs));
     check("…and its disassembly in address order", JSON.stringify(fn.matches[0].disassembly.map((d) => d.address)) === '["0x401000","0x401001"]', JSON.stringify(fn.matches[0].disassembly));
-    const inside = await adapter.functions.getFunction({ address: "0x401008", limit: 5, context: 0 });
+    const inside = await adapter.functions.getFunction({ address: "0x401008", limit: 5, context: 0, relatedComments: false });
     check("an address inside a body finds the function containing it", inside.matches.map((m) => m.entry).join() === "0x401000", JSON.stringify(inside.matches.map((m) => m.entry)));
-    const across = await adapter.functions.getFunction({ name: "loader", limit: 5, context: 0 });
+    const across = await adapter.functions.getFunction({ name: "loader", limit: 5, context: 0, relatedComments: false });
     check("a function in an alias root is found and attributed to that alias", across.matches.length === 1 && across.matches[0].root === "~/extra" && across.matches[0].program === "/two.elf", JSON.stringify(across.matches.map((m) => [m.root, m.program])));
-    const none = await adapter.functions.getFunction({ name: "nothing_here", limit: 5, context: 0 });
+    const none = await adapter.functions.getFunction({ name: "nothing_here", limit: 5, context: 0, relatedComments: false });
     check("a name that matches nothing returns no matches and says nothing was wrong", none.matches.length === 0 && none.total === 0);
+
+    const [f] = fn.matches;
+    check("the plate comment at the entry is the function's header", f.plate_comment === "Loads the archive." && f.repeatable_comment === null, JSON.stringify([f.plate_comment, f.repeatable_comment]));
+    check("pre, eol and post comments sit inline at their instructions, marked by kind",
+      JSON.stringify(f.disassembly) === JSON.stringify([
+        { address: "0x401000", text: "PUSH EBP", comments: [{ kind: "post", text: "prologue done" }] },
+        { address: "0x401001", text: "MOV EAX,0x1a0", comments: [{ kind: "pre", text: "check the magic" }, { kind: "eol", text: "416 is the header size" }] },
+      ]), JSON.stringify(f.disassembly));
+    check("with every instruction returned, no comment is outside the disassembly", f.comments_outside_disassembly === 0, String(f.comments_outside_disassembly));
+    check("a body comment at no instruction is listed on its own, not dropped",
+      JSON.stringify(f.other_comments) === '[{"address":"0x40100e","kind":"post","text":"jump table for the loader"}]', JSON.stringify(f.other_comments));
+    const header = await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 1, relatedComments: false });
+    check("a comment at an instruction the disassembly doesn't reach is counted, not dropped",
+      header.matches[0].comments_outside_disassembly === 2 && header.matches[0].disassembly.length === 1 && header.matches[0].plate_comment === "Loads the archive.", JSON.stringify(header.matches[0].comments_outside_disassembly));
+    // The function references 0x402000, which carries a repeatable comment. Ghidra would show it here at
+    // every reference; stackmap shows it only at its own address unless asked.
+    check("a repeatable comment at a referenced address is not repeated in the function by default",
+      !JSON.stringify(fn).includes("every level loads") && !("related_comments" in f), JSON.stringify(f));
+    const related = (await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 2, relatedComments: true })).matches[0].related_comments;
+    check("related_comments brings in the comments at what the function references, with address and kind",
+      JSON.stringify(related) === JSON.stringify([
+        { address: "0x401200", kind: "plate", text: "Frees the buffer.", function: null, data: null },
+        { address: "0x402000", kind: "repeatable", text: "the archive every level loads", function: null, data: { address: "0x402000", name: "s_VZ.WAD_00402000" } },
+        { address: "EXTERNAL::0x1", kind: "plate", text: "imported from the loader", function: null, data: null },
+      ]), JSON.stringify(related));
+    check("commented addresses the export didn't reach are reported", fn.caveats.some((c) => /\/one\.exe: 2 commented address\(es\) are outside memory and not external symbols/.test(c)), JSON.stringify(fn.caveats));
 
     const type = await adapter.types.getType({ name: "Header", limit: 5, depth: 1 });
     check("a type is found by name, with its size and alignment", type.matches[0]?.size === 8 && type.matches[0]?.align === 4, JSON.stringify(type.matches[0]));
@@ -348,6 +447,61 @@ try {
     check("…and the type's caveats explain what an anonymous member is", type.matches[0].caveats.some((c) => /anonymous member has no name/.test(c)), JSON.stringify(type.matches[0].caveats));
     check("a program with no debug types says so rather than answering empty",
       type.caveats.some((c) => /\/two\.elf: this program has no imported debug types/.test(c)), JSON.stringify(type.caveats));
+
+    const enumeration = (await adapter.types.getType({ name: "Palette", limit: 5, depth: 1 })).matches[0];
+    check("an enum is found by name, with its values, comments and size",
+      enumeration?.kind === "enum" && enumeration.size === 8 && enumeration.description === "palette index" &&
+        JSON.stringify(enumeration.values) === '[{"name":"RED","value":"0","comment":null},{"name":"GREEN","value":"1","comment":"the default"},{"name":"PAL_MAX","value":"9223372036854775807","comment":null}]',
+      JSON.stringify(enumeration));
+    const typedefs = (await adapter.types.getType({ path: "/p.pdb/HeaderAlias", limit: 5, depth: 1 })).matches[0];
+    check("a typedef is found by path, with the type it names and that type's layout",
+      typedefs?.kind === "typedef" && typedefs.base_type?.path === "/p.pdb/Header" && typedefs.base_type.layout?.fields?.length === 2, JSON.stringify(typedefs));
+    const shallow = (await adapter.types.getType({ path: "/p.pdb/HeaderAlias", limit: 5, depth: 0 })).matches[0];
+    check("…and at depth 0 says where its base type's layout is", shallow.base_type.layout === undefined && shallow.caveats.some((c) => /ask for \/p\.pdb\/Header /.test(c)), JSON.stringify(shallow));
+
+    const data = async (query) => adapter.data.getData({ limit: 5, maxBytes: 256, relatedComments: false, ...query });
+    const callback = (await data({ name: "g_callback" })).matches[0];
+    check("a global is found by name, with its type, size, source and value",
+      callback?.program === "/one.exe" && callback.type === "pointer" && callback.size === 4 && callback.source === "USER_DEFINED" && callback.value === "FUN_00401000" && callback.value_cut === null,
+      JSON.stringify(callback));
+    check("…its references from it, naming the function it points at",
+      JSON.stringify(callback.references.from) === JSON.stringify([{ from: "0x404000", to: "0x401000", type: "DATA", via: "reference", function: { entry: "0x401000", name: "FUN_00401000" }, data: null }]),
+      JSON.stringify(callback.references.from));
+    check("…and references to it from other data, naming that data",
+      JSON.stringify(callback.references.to) === JSON.stringify([{ from: "0x404010", to: "0x404000", type: "DATA", via: "reference", function: null, data: { address: "0x404010", name: "g_table" } }]),
+      JSON.stringify(callback.references.to));
+    const exactFirst = await data({ name: "g_table" });
+    check("an exact name ranks before a name containing it", exactFirst.matches.map((m) => m.name).join() === "g_table,g_table_second" && exactFirst.total === 2, JSON.stringify(exactFirst.matches.map((m) => m.name)));
+    const byAddress = await data({ address: "0x404013" });
+    check("an address inside a typed item finds that item", byAddress.matches.map((m) => m.name).join() === "g_table", JSON.stringify(byAddress.matches.map((m) => m.name)));
+    const offcut = (await data({ address: "0x404014" })).matches[0];
+    check("an address with its own label finds that label, which names the item it is inside", offcut?.name === "g_table_second" && offcut.type === null && offcut.inside === "0x404010", JSON.stringify(offcut));
+    const table = exactFirst.matches[0];
+    check("an item carries every comment at an address it covers", JSON.stringify(table.comments) === '[{"address":"0x404010","kind":"eol","text":"two handlers"},{"address":"0x404014","kind":"pre","text":"second handler"}]', JSON.stringify(table.comments));
+    const untyped = (await data({ address: "0x402000" })).matches[0];
+    check("a label on untyped bytes is found, with no type, size or value",
+      untyped?.name === "s_VZ.WAD_00402000" && untyped.type === null && untyped.size === null && untyped.value === null && untyped.value_cut === null, JSON.stringify(untyped));
+    check("…with the repeatable comment at its own address, marked as one",
+      JSON.stringify(untyped.comments) === '[{"address":"0x402000","kind":"repeatable","text":"the archive every level loads"}]', JSON.stringify(untyped.comments));
+    check("…and every reference to it: an instruction's, and a pointer word from stackmap's own scan",
+      JSON.stringify(untyped.references.to.map((r) => [r.from, r.type, r.via, r.function?.name ?? null])) === '[["0x401001","READ","reference","FUN_00401000"],["0x403000",null,"pointer word (4 bytes)",null]]',
+      JSON.stringify(untyped.references.to));
+    const cut = (await data({ name: "g_credits" })).matches[0];
+    check("a long value is cut at 256 bytes by default without splitting a character, and the cut gives the full size",
+      cut.value === `x${"\u00e9".repeat(127)}` && JSON.stringify(cut.value_cut) === '{"shown_bytes":255,"full_bytes":401}' && cut.size === 401, JSON.stringify([cut.value.length, cut.value_cut]));
+    const short = (await data({ name: "g_credits", maxBytes: 5 })).matches[0];
+    check("max_bytes sets the cut", short.value === "x\u00e9\u00e9" && JSON.stringify(short.value_cut) === '{"shown_bytes":5,"full_bytes":401}', JSON.stringify([short.value, short.value_cut]));
+    const whole = (await data({ name: "g_credits", maxBytes: 401 })).matches[0];
+    check("…and a cap the value fits in reports no cut", whole.value.length === 201 && whole.value_cut === null, JSON.stringify(whole.value_cut));
+    check("get_data brings no related comments unless asked", !("related_comments" in callback) && !JSON.stringify(callback).includes("Loads the archive"), JSON.stringify(callback));
+    const relatedData = (await data({ name: "g_callback", relatedComments: true })).matches[0].related_comments;
+    check("related_comments on data covers both what it references and what references it",
+      JSON.stringify(relatedData.map((c) => [c.address, c.kind, c.function?.name ?? null, c.data?.name ?? null])) ===
+        '[["0x401000","plate","FUN_00401000",null],["0x401000","post","FUN_00401000",null],["0x404010","eol",null,"g_table"]]',
+      JSON.stringify(relatedData));
+    const noData = await data({ name: "nothing_here" });
+    check("a label that matches nothing says what the data section leaves out, per program",
+      noData.total === 0 && noData.caveats.filter((c) => /3 label\(s\) on instructions are code .*1 are outside memory.*2 defined data item\(s\) have no label/.test(c)).length === 2, JSON.stringify(noData.caveats));
 
     const str = await adapter.xref.findRefs({ string: "VZ.WAD", limit: 10, context: 1 });
     check("a string reference is found through an instruction reference",
@@ -360,18 +514,18 @@ try {
     const hop = await adapter.xref.findRefs({ string: "SHARED.WAD", limit: 10, context: 0 });
     check("an instruction that reads a pointer word is reported as reaching the string",
       hop.hits.some((h) => h.via.includes("to the pointer word 0x600000") && h.address === "0x401000" && h.function?.name === "loader"), JSON.stringify(hop.hits.map((h) => h.via)));
-    const missing = await adapter.xref.findRefs({ string: "not-in-any-program", limit: 5, context: 0 });
+    const missing = await adapter.xref.findRefs({ string: "not-in-any-program", limit: 5, context: 0, relatedComments: false });
     check("a string no program holds is reported as absent per program", missing.hits.length === 0 && missing.caveats.filter((c) => /no string matching/.test(c)).length === 2, JSON.stringify(missing.caveats));
 
-    const constant = await adapter.xref.findRefs({ constant: "0x1a0", limit: 5, context: 0 });
+    const constant = await adapter.xref.findRefs({ constant: "0x1a0", limit: 5, context: 0, relatedComments: false });
     check("a constant is found among instruction operands", constant.hits.length === 1 && constant.hits[0].address === "0x401001" && constant.hits[0].kind === "constant", JSON.stringify(constant.hits));
-    const decimal = await adapter.xref.findRefs({ constant: "416", limit: 5, context: 0 });
+    const decimal = await adapter.xref.findRefs({ constant: "416", limit: 5, context: 0, relatedComments: false });
     check("the same constant in decimal finds the same instruction", decimal.hits.map((h) => h.address).join() === "0x401001", JSON.stringify(decimal.hits.map((h) => h.address)));
-    const negative = await adapter.xref.findRefs({ constant: "-1", limit: 5, context: 0 });
+    const negative = await adapter.xref.findRefs({ constant: "-1", limit: 5, context: 0, relatedComments: false });
     check("a negative constant is also looked up as its two's complement", negative.total === 0 && negative.hits.length === 0);
     let bad = null;
     try {
-      await adapter.xref.findRefs({ constant: "not a number", limit: 5, context: 0 });
+      await adapter.xref.findRefs({ constant: "not a number", limit: 5, context: 0, relatedComments: false });
     } catch (err) {
       bad = err.message;
     }
@@ -380,6 +534,7 @@ try {
     const stats = adapter.stats();
     check("stats count each root's programs and rows", stats.roots.length === 2 && stats.roots[0].functions === 1 && stats.roots[0].programs === "/one.exe" && stats.roots[1].programs === "/two.elf", JSON.stringify(stats.roots));
     check("stats name the adapter and how many exports were opened", stats.adapter === "ghidra" && stats.exportsLoaded === 2);
+    check("stats count data labels and comments per root", stats.roots[0].data === 6 && stats.roots[0].comments === 10 && stats.roots[1].data === 0, JSON.stringify(stats.roots.map((r) => [r.data, r.comments])));
 
     // A root that is a Ghidra project with no export yet, and one that is not a project at all.
     const bare = project("bare", { versions: [4] });
@@ -388,7 +543,7 @@ try {
       { kind: "root", configured: bare.location, path: bare.location, include: null, exclude: null },
       { kind: "alias", configured: "~/not-ghidra", path: sandbox, include: null, exclude: null },
     ]);
-    const empty = await noExport.functions.getFunction({ name: "anything", limit: 5, context: 0 });
+    const empty = await noExport.functions.getFunction({ name: "anything", limit: 5, context: 0, relatedComments: false });
     check("a project with no export says which script to run rather than answering empty",
       empty.caveats.some((c) => /bare\.gpr has no export in bare\.stackmap\/. Run ghidra_scripts\/StackmapExport\.java/.test(c)), JSON.stringify(empty.caveats));
     check("a root that is not a Ghidra project directory is reported too",
@@ -412,18 +567,18 @@ try {
     // Staleness reaches the answers, and is re-read per call: this adapter already answered above,
     // and the program is saved in Ghidra only now.
     writeFileSync(join(main.dbDir, "db.5.gbf"), "saved in Ghidra");
-    const sameAdapter = await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 0 });
+    const sameAdapter = await adapter.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 0, relatedComments: false });
     check("an adapter that already answered notices the program being saved afterwards",
       sameAdapter.caveats.some((c) => /was saved in Ghidra since this export was written/.test(c)), JSON.stringify(sameAdapter.caveats));
     const stale = ghidraFactory.create(cfg, roots);
-    const staleAnswer = await stale.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 0 });
+    const staleAnswer = await stale.functions.getFunction({ name: "FUN_00401000", limit: 5, context: 0, relatedComments: false });
     check("an answer from a stale export carries the reason in its caveats",
       staleAnswer.matches.length === 1 && staleAnswer.caveats.some((c) => /was saved in Ghidra since this export was written/.test(c)), JSON.stringify(staleAnswer.caveats));
 
     // An adapter holds its indexes open until closed. Windows refuses to delete or replace an open
     // file, so a handle nobody closes breaks the sandbox cleanup below and a reindex after an export
     // changes. A closed adapter refuses lookups rather than quietly reopening its indexes.
-    const lookup = { name: "FUN_00401000", limit: 5, context: 0 };
+    const lookup = { name: "FUN_00401000", limit: 5, context: 0, relatedComments: false };
     for (const a of [adapter, noExport, stale]) a.close();
     let closed = await rejects(() => adapter.functions.getFunction(lookup), /index "bin" was closed/);
     check("a closed adapter refuses lookups instead of reopening its indexes", closed.ok, closed.detail);
