@@ -11,7 +11,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import crossSpawn from "cross-spawn";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,7 +100,7 @@ const ghidraRoot = join(sandbox, "bin-project");
   write(ghidraRoot, "binaries.gpr", "");
   const stat = statSync(join(db, "db.7.gbf"));
   write(ghidraRoot, "binaries.stackmap/game.exe.json", JSON.stringify({
-    format_version: 3,
+    format_version: 4,
     exporter: { script: "StackmapExport", ghidra_version: "12.1.3", exported_at: "2026-09-17T00:00:00Z", decompile_timeout_seconds: 60 },
     project: { location: `${ghidraRoot}/`, name: "binaries", gpr: join(ghidraRoot, "binaries.gpr") },
     program_database: { file_id: "fileid7", folder: "00/~00000000.db", file: "db.7.gbf", version: 7, size: stat.size, mtime_ms: stat.mtimeMs },
@@ -142,9 +142,9 @@ const ghidraRoot = join(sandbox, "bin-project");
       { address: "0x402000", kind: "repeatable", text: "opened by every save" },
     ],
     instructions: [
-      ["0x401000", "0x401000", "PUSH EBP", [], []],
-      ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], []],
-      ["0x401006", "0x401000", "PUSH 0x402000", [], [["0x402000", "DATA"]]],
+      ["0x401000", "0x401000", "PUSH EBP", [], [], []],
+      ["0x401001", "0x401000", "MOV EAX,0x1a0", ["0x1a0"], [], []],
+      ["0x401006", "0x401000", "PUSH 0x402000", [], [["0x402000", "DATA", 0]], [[0, 5, 8, "scalar", "0x402000"]]],
     ],
     functions: [{
       name: "load_save", entry: "0x401000", size: 16, body: [["0x401000", "0x40100f"]], signature: "int load_save(char *)",
@@ -410,6 +410,39 @@ try {
       r = await call("stackmap_resolve", { symbol: "App\\X", scope: ["binary"] });
       check("a Ghidra project can't answer stackmap_resolve either",
         r.body?.results?.[0]?.error?.includes('needs the "resolve" capability, which index "binary" (adapter "ghidra")'), r.show);
+
+      // A note stamped on a function goes stale when the function changes, not when the program is
+      // exported again. stackmap_indexes isn't called here: it would reopen the export by itself.
+      const exportFile = join(ghidraRoot, "binaries.stackmap", "game.exe.json");
+      const reexport = (edit) => {
+        const value = JSON.parse(readFileSync(exportFile, "utf8"));
+        value.exporter.exported_at = new Date().toISOString();
+        edit(value);
+        writeFileSync(`${exportFile}.tmp`, JSON.stringify(value));
+        renameSync(`${exportFile}.tmp`, exportFile);
+      };
+      r = await call("note_write", { title: "load_save reads the slot", body: "It opens SAVE.WAD and reads the slot header.", repo: "binary", functions: [{ program: "/game.exe", function: "load_save" }] });
+      check("note_write stamps a compiled function", r.body?.stampedFunctions === 1 && r.body?.written === "load-save-reads-the-slot", r.show);
+      const fnHash = (await call("stackmap_get_function", { name: "load_save", scope: ["binary"] })).body?.results?.[0]?.value?.matches?.[0]?.hash;
+      r = await call("note_get", { id: "load-save-reads-the-slot" });
+      check("…with the hash stackmap_get_function shows", /^[0-9a-f]{64}$/.test(fnHash ?? "") && r.body?.functions?.[0]?.hash === fnHash && r.body?.drift?.[0]?.state === "unchanged", r.show);
+      reexport((v) => {
+        v.instructions[2][2] = "PUSH 0x402800";
+        v.instructions[2][4] = [["0x402800", "DATA", 0]];
+        v.instructions[2][5] = [[0, 5, 8, "scalar", "0x402800"]];
+      });
+      r = await call("note_get", { id: "load-save-reads-the-slot" });
+      check("a new export in which only a referenced address moved leaves it unchanged", r.body?.drift?.[0]?.state === "unchanged" && r.body?.caveat === null, r.show);
+      reexport((v) => {
+        v.instructions[1][2] = "MOV EAX,0x1a4";
+        v.instructions[1][3] = ["0x1a4"];
+      });
+      r = await call("note_search", { query: "slot header" });
+      check("a new export in which the function changed is seen by the next note_search", r.body?.results?.[0]?.drift?.[0]?.state === "changed" && /load_save:changed/.test(r.body.results[0].caveat ?? ""), r.show);
+      r = await call("note_write", { title: "not compiled", body: "x", repo: "fixture", functions: [{ program: "/game.exe", function: "load_save" }] });
+      check("stamping a function in a project that isn't Ghidra's is an error naming the project and what it lacks", r.isError && /note_write needs the "functions" capability, which index "fixture" \(adapter "laravel"\) does not provide/.test(r.text), r.show);
+      r = await call("note_write", { title: "x", body: "x", repo: "binary", functions: ["load_save"] });
+      check("a function that isn't an object is an error", r.isError && /functions\[0\] = "load_save"/.test(r.text), r.show);
 
       // Saving the program in Ghidra must show up as a caveat on the next answer.
       writeFileSync(join(ghidraRoot, "binaries.rep", "idata", "00", "~00000000.db", "db.8.gbf"), "saved again");
