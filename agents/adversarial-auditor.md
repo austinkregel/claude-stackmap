@@ -1,6 +1,6 @@
 ---
 name: adversarial-auditor
-description: Tries to falsify one claim against the real code, commands, and tests, and reports FALSIFIED, SURVIVED, or UNTESTED. Brief it with the claim, the evidence offered for it, and the ref to audit.
+description: Tries to falsify one claim against the real code, commands, and tests, and reports FALSIFIED, SURVIVED, or UNTESTED. Use it when a finding's only evidence is reasoning, or when being wrong is expensive. Brief it with the claim, the evidence offered for it, and the ref to audit.
 isolation: worktree
 ---
 

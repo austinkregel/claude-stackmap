@@ -160,9 +160,9 @@ try {
   try {
     const listed = (await client.listTools()).tools;
     const names = listed.map((t) => t.name).sort().join();
-    check("lists all twenty-three tools", names === [
+    check("lists all twenty-one tools", names === [
       "note_get", "note_query", "note_schemas", "note_search", "note_supersede", "note_write",
-      "plan_add_task", "plan_close", "plan_create", "plan_create_child", "plan_get", "plan_list", "plan_resolve_task", "plan_select", "plan_status", "plan_update_task",
+      "plan_add_task", "plan_close", "plan_create", "plan_list", "plan_resolve_task", "plan_select", "plan_status", "plan_update_task",
       "stackmap_add_index", "stackmap_bindings", "stackmap_get_function", "stackmap_get_type", "stackmap_indexes", "stackmap_resolve", "stackmap_xref",
     ].join(), names);
     const interactive = listed.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
@@ -369,14 +369,14 @@ try {
       const rootId = r.body?.created;
       check("plan_create makes an active root plan", Boolean(rootId) && r.body?.plan?.status === "active" && r.body.plan.tasks.length === 2, r.show);
       r = await call("plan_create", { ...as(me), title: "Second", deliverable: { kind: "in-place" } });
-      check("a second root plan in the session is refused", r.isError && /already has active plan/.test(r.text), r.show);
+      check("a second plan without from_task is refused, and the refusal names from_task", r.isError && /already has active plan/.test(r.text) && /from_task/.test(r.text), r.show);
       r = await call("plan_create", { ...as({ ...me, session_id: "s2" }), title: "Bad", deliverable: "in-place" });
       check("a deliverable that isn't an object is an error showing the value", r.isError && /'deliverable' must be an object, got "in-place"/.test(r.text), r.show);
-      r = await call("plan_create_child", { ...as(me), title: "Investigate webhook retries", deliverable: { kind: "in-place" } });
-      check("plan_create_child without from_task is refused before anything is written", r.isError && /requires 'from_task'/.test(r.text), r.show);
-      r = await call("plan_create_child", { ...as(me), title: "Investigate webhook retries", from_task: "t1", deliverable: { kind: "in-place" }, tasks: ["read the retry code"] });
+      r = await call("plan_create", { ...as({ ...me, session_id: "s2" }), title: "Investigate webhook retries", from_task: "t1", deliverable: { kind: "in-place" } });
+      check("from_task with no active plan is refused, not turned into a root plan", r.isError && /no active plan to open a child from/.test(r.text), r.show);
+      r = await call("plan_create", { ...as(me), title: "Investigate webhook retries", from_task: "t1", deliverable: { kind: "in-place" }, tasks: ["read the retry code"] });
       const childId = r.body?.created;
-      check("plan_create_child pauses the parent at the named task", r.body?.paused?.id === rootId && r.body?.paused?.resume_at === "t1", r.show);
+      check("plan_create with from_task opens a child and pauses the parent at that task", r.body?.paused?.id === rootId && r.body?.paused?.resume_at === "t1", r.show);
       r = await call("plan_status", as(me));
       check("plan_status shows the child active, with its parent chain", r.body?.active?.id === childId && r.body.active.ancestors?.[0]?.id === rootId && r.body.active.ancestors[0].resume_at === "t1" && r.body.paused?.[0]?.id === rootId, r.show);
 
@@ -395,8 +395,8 @@ try {
       check("plan_resolve_task refuses done", r.isError && /must be one of not_needed/.test(r.text), r.show);
       r = await call("plan_resolve_task", { ...as({ ...me, transcript_uuid: "uuid-7" }), id: childId, tasks: ["t2"], state: "not_needed", reason: "covered", user_quote: "skip the write-up" });
       check("plan_resolve_task records the state with the stamped transcript uuid", r.body?.resolved?.join() === "t2" && r.body?.openTasks?.length === 0, r.show);
-      r = await call("plan_get", { ...as(me), id: childId });
-      check("plan_get returns the record with the resolution", r.body?.plan?.tasks?.[1]?.resolution?.transcript_uuid === "uuid-7" && r.body.ancestors?.[0]?.id === rootId, r.show);
+      r = await call("plan_status", { ...as(me), id: childId });
+      check("plan_status with an id returns that record with the resolution", r.body?.plan?.tasks?.[1]?.resolution?.transcript_uuid === "uuid-7" && r.body.ancestors?.[0]?.id === rootId, r.show);
 
       r = await call("plan_close", { ...as(me), id: rootId, summary: "x" });
       check("the parent can't close while its child is open", r.isError && new RegExp(`open child plans: ${childId}`).test(r.text), r.show);

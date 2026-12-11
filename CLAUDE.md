@@ -10,7 +10,7 @@ repo, each with a different runtime and different failure semantics:
 | Surface | Entry point | Runs from | Needs a build? |
 |---|---|---|---|
 | MCP server (`stackmap_*`, `note_*`, `plan_*` tools) | `scripts/launch` (`launch.cmd` on Windows) → `dist/index.js` | compiled TS | **yes** |
-| Hooks (guards, house rules, freshness, fetch sanity, skill and audit checks) | `hooks/hooks.json` → `scripts/guard` / `scripts/hook-open` (`.cmd` on Windows) → `scripts/*.mjs` | plain `.mjs`, never `dist/` | no |
+| Hooks (guards, house rules, freshness, fetch sanity, audit checks) | `hooks/hooks.json` → `scripts/guard` / `scripts/hook-open` (`.cmd` on Windows) → `scripts/*.mjs` | plain `.mjs`, never `dist/` | no |
 | `sm` CLI | `bin/sm` (`bin/sm.cmd` on Windows) → `scripts/cli/main.mjs` | plain `.mjs` | no |
 | Skills | `skills/*/SKILL.md` | markdown | no |
 | Agents | `agents/*.md` (auto-discovered; no `agents` key in `plugin.json`) | markdown | no |
@@ -39,7 +39,6 @@ node scripts/truncate-test.mjs      # no-truncate
 node scripts/suppress-test.mjs      # no-suppress + suppression catalog integrity
 node scripts/house-rules-test.mjs   # house rules: extend/replace/disable and every failure path
 node scripts/hooks-test.mjs         # the hook-open launcher, freshness, fetch sanity, config.example.json
-node scripts/skill-check-test.mjs   # /review and /double-blind closing blocks, arming, loop safety
 node scripts/audit-test.mjs         # the auditor's report check, Reproducers against transcript fixtures, lag retries
 node scripts/cli-test.mjs           # every sm subcommand through bin/sm: output, counts, --json, exit codes
 node scripts/config-test.mjs        # config resolution, per-entry validation, scope, detection, roots, cache, addIndex  (needs dist/)
@@ -49,7 +48,7 @@ node scripts/plans-test.mjs         # plan store: plans config section, record v
 node scripts/smoke.mjs              # every MCP tool over stdio: scope, aliases, duplicates, add-index, typed notes, notesDir change, plan tools, plus a no-config server  (needs dist/)
 ```
 
-Every suite uses temporary config, state, notes, and fixtures (`$STACKMAP_CONFIG`, `$STACKMAP_STATE`,
+Every suite uses temporary config, state, notes, and fixtures (`$STACKMAP_CONFIG`,
 `HOME` and `USERPROFILE`); keep it that way in any new test, so none reads your real config.
 
 Suites must run on Linux, macOS, and Windows (CI runs all three, `.github/workflows/test.yml`):
@@ -75,9 +74,7 @@ adapter.
 Notes live under `notesDir` (default `~/.config/stackmap/notes/`): one markdown file per note, plus a
 `<id>.json` data file beside each typed note.
 Plans live under `plans.dir` (default `~/.config/stackmap/plans/`): one `<id>.json` per plan.
-Per-session hook state (`sessions/<id>.review.json`) lives in `~/.stackmap/`, or under
-`$STACKMAP_STATE` (must be absolute). `stateDir()` in `scripts/hook-lib.mjs` is the only place that
-path is resolved.
+No hook keeps per-session state.
 
 ## Architecture invariants
 
@@ -115,8 +112,8 @@ Both wrappers accept only `[a-z0-9-]+.mjs` script names.
   `no-truncate.mjs`, `no-suppress.mjs`, `plan-identity.mjs`. Any failure to evaluate a call blocks
   it; the suites assert those paths.
 - `scripts/hook-open <script>` (and `hook-open.cmd`) → **fails open, visibly** (exit 1 with a
-  `systemMessage`). Wraps `freshness.mjs`, `house-rules.mjs`, `fetch-sanity.mjs`, `skill-arm.mjs`,
-  `skill-check.mjs`, `audit-check.mjs`.
+  `systemMessage`). Wraps `freshness.mjs`, `house-rules.mjs`, `fetch-sanity.mjs`,
+  `audit-check.mjs`.
 
 `scripts/hook-lib.mjs` owns the wire protocol. Its helpers set `process.exitCode` and return; never
 call `process.exit()` after writing a decision. Stop blocks use top-level `{ "decision": "block", "reason" }`.
@@ -169,18 +166,22 @@ leaves that text out while the named guard (`guard`, `noTruncate`, `commitMessag
 `noSuppress:<category>`) is enabled. Tag only text the guard's block message fully covers. An
 unknown name or a misplaced tag injects nothing. `houseRules.subagents: false` skips SubagentStart.
 
-### Closing blocks are checked by hooks, defined in one place
+A guard's block message is read by the agent and costs it tokens: keep it to the violation, the
+reason in a sentence or two, and the permitted alternative. The `no-truncate` message has a length
+budget that `truncate-test` asserts. Its purpose (a filtered result isn't evidence, and the rule
+outranks advice to trim output) is stated in the message and in the `command-output` house rule,
+which is therefore not tagged `enforced-by`. Don't add detection for workarounds (a container, a
+script that filters); say why the rule exists instead.
 
-`scripts/deliverables.mjs` owns every closing block (review, double-blind, audit report), the
-checks that name what a message is missing, and `ENFORCED_SKILLS`. The skill text and the check
-must change together. Hooks import it; no hook imports another hook.
+### The auditor's closing block is checked by a hook, defined in one place
 
-- `skill-arm.mjs` (UserPromptSubmit) writes `sessions/<id>.<skill>.json` only when the prompt
-  literally invokes a skill in `ENFORCED_SKILLS`. Background-task notifications also arrive as
-  prompts (a `<task-notification>` envelope carrying an agent's output); `isTaskNotification`
-  excludes them, since the payload has no other marker of origin. `skill-check.mjs` (Stop) blocks
-  until the final message satisfies every armed skill, clearing each marker as it is satisfied.
-  Markers older than 6 hours or corrupt are cleared.
+`scripts/deliverables.mjs` owns the audit report block and the checks that name what a report is
+missing. The agent text and the check must change together. Hooks import it; no hook imports another
+hook. There is no skill or hook that enforces a closing block on the main session: the `review` and
+`double-blind` skills and the hooks that armed them were removed, because a mandated review ritual is
+the kind of harness structure newer models don't need. The auditor stays, since its Reproducers are
+checked against its own transcript, which is ground truth and not another model's opinion.
+
 - `audit-check.mjs` (SubagentStop, matcher `^stackmap:adversarial-auditor$`) blocks the auditor
   until its report is complete. FALSIFIED and SURVIVED require PROVEN and at least one Reproducer.
   Called for any other agent type, it reports an error rather than passing.
@@ -199,16 +200,16 @@ must change together. Hooks import it; no hook imports another hook.
   - Anything unexpected is a `TranscriptError`, not a partial read.
 - The auditor's report block in `agents/adversarial-auditor.md` must equal `AUDIT_BLOCK` exactly;
   plugin-test compares the text, not just labels.
-- On `stop_hook_active` neither blocks again: the turn or agent ends and a `systemMessage` names
-  what is still missing.
+- On `stop_hook_active` it does not block again: the agent ends and a `systemMessage` names what
+  is still missing.
 
 ### Agents audit `main` unless a ref is named
 
 Claude Code starts an `isolation: worktree` agent at the remote's default branch (e.g.
 `origin/main`), not local `main` or the current branch. Agents therefore check out explicitly: the
 ref the brief names, or `main`, and report `<ref>@<sha>`. When no ref is named and the current
-branch isn't `main`, the skills ask before dispatching. Don't make a skill or agent silently switch
-to the current branch.
+branch isn't `main`, the auditor uses `main`. Don't make an agent silently switch to the current
+branch.
 
 ### Three kinds of edge, never conflated
 

@@ -92,16 +92,16 @@ function findViolation(command, consumerList) {
   );
 }
 
-const reasonFor = (violation, consumers) =>
-  `Blocked: ${violation}.\n\n` +
-  "House rule: never cut down a live command's output. It hides errors and context, and the " +
-  "command may not be safe to run again just to see what was cut.\n\n" +
-  "Capture the full output first, then read it:\n" +
-  "  <command> 2>&1 | tee /tmp/<name>.log\n" +
-  "tee must be the command straight after the pipe; a filter after it is fine " +
-  "(`<command> 2>&1 | tee /tmp/<name>.log | tail -20`). Searching or tailing the saved FILE " +
-  "afterwards is fine too. If the program has its own limiting flag, use that.\n\n" +
-  `Truncating filters (guard.noTruncate.consumers): ${consumers.join(", ")}.`;
+/**
+ * What the agent reads when blocked, so every character is a token it pays for. The fixed part is
+ * kept under 350 characters after the first line (truncate-test asserts it); the list of filters lives in the config and
+ * the README, not here.
+ */
+const reasonFor = (violation) =>
+  `Blocked: ${violation}.\n` +
+  "A filtered result isn't evidence: an empty match can hide the real failure. " +
+  "Save the full output (cmd 2>&1 | tee f), then read f. " +
+  "This overrides advice to trim output to save tokens, including filtering through a container or script.";
 
 async function main() {
   let input;
@@ -134,7 +134,7 @@ async function main() {
     }
     throw err;
   }
-  if (violation) return deny(reasonFor(violation, consumers));
+  if (violation) return deny(reasonFor(violation));
 }
 
 main().catch((err) => failClosed(HOOK, `internal error (${err?.message ?? err})`));

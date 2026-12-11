@@ -20,7 +20,7 @@ const F = (...parts) => parts.join("");
 
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-suppress-"));
 const configPath = join(sandbox, "config.json");
-const env = { ...process.env, STACKMAP_CONFIG: configPath, STACKMAP_STATE: join(sandbox, "state") };
+const env = { ...process.env, STACKMAP_CONFIG: configPath };
 const setConfig = (obj) => writeFileSync(configPath, JSON.stringify(obj));
 
 const tally = (ok) => {
@@ -56,6 +56,15 @@ try {
       const selfHits = rulesForPath(file).filter((r) => r.pattern.test(source)).map((r) => r.id);
       console.log(`${tally(selfHits.length === 0) ? "PASS" : "FAIL"}  ${file} matches none of its own rules${selfHits.length ? `  <- ${selfHits}` : ""}`);
     }
+  }
+
+  console.log("\n-- the block message is short: the agent pays tokens for every character --");
+  {
+    const r = crossSpawn.sync(guard, ["no-suppress.mjs"], { input: JSON.stringify(add("a.js", F("// eslint", "-disable-next-line"))), encoding: "utf8", env });
+    const lines = (r.stderr ?? "").trim().split("\n");
+    const last = lines[lines.length - 1];
+    console.log(`${tally(r.status === BLOCK && last.length <= 300) ? "PASS" : "FAIL"}  the explanation line is ${last.length} characters (budget 300)`);
+    console.log(`${tally(/isn't a pass/.test(last) && /tell the user/.test(last)) ? "PASS" : "FAIL"}  it still says why and what to do instead`);
   }
 
   console.log("\n-- lookalikes that must survive --");

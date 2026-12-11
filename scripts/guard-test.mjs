@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Suite for the destructive-command guard (guard.mjs) and its guard wrapper (scripts/guard, or guard.cmd on Windows), including every
- * fail-closed path, and for plan-identity.mjs, which stamps the caller into every plan tool call. Uses a temporary $STACKMAP_CONFIG and $STACKMAP_STATE, never the real ones.
+ * fail-closed path, and for plan-identity.mjs, which stamps the caller into every plan tool call. Uses a temporary $STACKMAP_CONFIG, never the real one.
  */
 import { execFileSync } from "node:child_process";
 import crossSpawn from "cross-spawn";
@@ -16,7 +16,7 @@ let failed = 0;
 
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-guard-"));
 const configPath = join(sandbox, "config.json");
-const env = { ...process.env, STACKMAP_CONFIG: configPath, STACKMAP_STATE: join(sandbox, "state") };
+const env = { ...process.env, STACKMAP_CONFIG: configPath };
 const setConfig = (obj) => writeFileSync(configPath, JSON.stringify(obj));
 
 function run(payload, { raw = false, script = "guard.mjs" } = {}) {

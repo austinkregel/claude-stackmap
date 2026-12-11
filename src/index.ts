@@ -14,7 +14,7 @@ import { countArg, stringArg } from "./args.js";
 import { COMPARATORS } from "./notes/query.js";
 import { openStore } from "../scripts/plan-store.mjs";
 import {
-  planAddTask, planClose, planCreate, planCreateChild, planGet, planList, planResolveTask, planSelect, planStatus, planUpdateTask,
+  planAddTask, planClose, planCreate, planList, planResolveTask, planSelect, planStatus, planUpdateTask,
 } from "./plans/tools.js";
 
 const SCOPE_ARG = {
@@ -46,12 +46,18 @@ const PLAN_TOOLS = [
     name: "plan_status",
     description:
       "This session's plans: the active plan with its open tasks, the parent plans above it (each with the task it resumes at), open child plans, and plans that are paused, delivered, or drafts. " +
-      "The plan records are the source of truth; check this instead of relying on memory of the conversation.",
-    inputSchema: { type: "object", properties: { ...STAMP_ARG }, additionalProperties: false },
+      "With 'id', instead returns that one plan's full record with its parent plans.",
+    inputSchema: {
+      type: "object",
+      properties: { ...STAMP_ARG, id: { type: "string", description: "A plan id: return its full record instead of the session overview." } },
+      additionalProperties: false,
+    },
   },
   {
     name: "plan_create",
-    description: "Create a root plan and make it this session's active plan. Refused when the session already has an active plan: open a child with plan_create_child instead.",
+    description:
+      "Create a plan and make it this session's active plan. With no active plan this creates a root plan. With one, pass 'from_task' to open a child: " +
+      "the active plan is paused at that task and becomes active again when the child closes. Refused when a plan is active and 'from_task' is missing.",
     inputSchema: {
       type: "object",
       properties: {
@@ -60,27 +66,9 @@ const PLAN_TOOLS = [
         deliverable: DELIVERABLE_ARG,
         tasks: { type: "array", items: { type: "string" }, description: "Steps, in order. More can be added with plan_add_task." },
         projects: { type: "array", items: { type: "string" }, description: "stackmap project names the plan touches." },
+        from_task: { type: "string", description: "Opens a child of the active plan: its task (e.g. t3) to resume at when the child closes. Refused when the session has no active plan." },
       },
       required: ["title", "deliverable"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "plan_create_child",
-    description:
-      "Open a child plan when something discovered mid-plan deserves its own plan. The active plan is paused at 'from_task' and becomes active again when the child closes. " +
-      "Use this instead of silently widening the current plan's scope.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...STAMP_ARG,
-        title: { type: "string", description: "What the child plan delivers." },
-        from_task: { type: "string", description: "The active plan's task (e.g. t3) to resume at when the child closes. Required." },
-        deliverable: DELIVERABLE_ARG,
-        tasks: { type: "array", items: { type: "string" } },
-        projects: { type: "array", items: { type: "string" } },
-      },
-      required: ["title", "from_task", "deliverable"],
       additionalProperties: false,
     },
   },
@@ -98,11 +86,6 @@ const PLAN_TOOLS = [
       required: ["id"],
       additionalProperties: false,
     },
-  },
-  {
-    name: "plan_get",
-    description: "Fetch one plan's full record, with its parent plans.",
-    inputSchema: { type: "object", properties: { ...STAMP_ARG, id: { type: "string" } }, required: ["id"], additionalProperties: false },
   },
   {
     name: "plan_list",
@@ -123,7 +106,7 @@ const PLAN_TOOLS = [
   },
   {
     name: "plan_add_task",
-    description: "Add tasks to a plan you own, at the end or after a given task. Record every step here rather than only in the conversation.",
+    description: "Add tasks to a plan you own, at the end or after a given task.",
     inputSchema: {
       type: "object",
       properties: {
@@ -490,9 +473,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const plans = openStore();
       if (req.params.name === "plan_status") return text(planStatus(plans, args));
       if (req.params.name === "plan_create") return text(planCreate(plans, args));
-      if (req.params.name === "plan_create_child") return text(planCreateChild(plans, args));
       if (req.params.name === "plan_select") return text(planSelect(plans, args));
-      if (req.params.name === "plan_get") return text(planGet(plans, args));
       if (req.params.name === "plan_list") return text(planList(plans, args));
       if (req.params.name === "plan_add_task") return text(planAddTask(plans, args));
       if (req.params.name === "plan_update_task") return text(planUpdateTask(plans, args));

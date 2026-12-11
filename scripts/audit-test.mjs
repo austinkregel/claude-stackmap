@@ -18,7 +18,7 @@ import { sameShellCommand, verifyReproducers } from "./deliverables.mjs";
 const scripts = dirname(fileURLToPath(import.meta.url));
 const runner = join(scripts, "hook-open");
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-audit-"));
-const env = { ...process.env, STACKMAP_STATE: join(sandbox, "state"), STACKMAP_CONFIG: join(sandbox, "config.json") };
+const env = { ...process.env, STACKMAP_CONFIG: join(sandbox, "config.json") };
 const session = join(sandbox, "projects", "session-1");
 const subagents = join(session, "subagents");
 const toolResults = join(session, "tool-results");

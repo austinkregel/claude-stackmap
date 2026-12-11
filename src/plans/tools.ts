@@ -72,7 +72,13 @@ function ancestors(s: PlanStore, p: Plan) {
 }
 
 export function planStatus(s: PlanStore, args: any) {
-  const who = stamp("plan_status", args._stackmap);
+  const T = "plan_status";
+  const who = stamp(T, args._stackmap);
+  const id = stringArg(T, "id", args.id);
+  if (id !== undefined) {
+    const plan = s.get(id);
+    return { plan, ancestors: ancestors(s, plan) };
+  }
   const { plans, malformed } = s.list();
   const mine = plans.filter((p) => p.owner.session_id === who.session_id);
   const active = store.activePlan(s, who.session_id);
@@ -99,25 +105,19 @@ export function planStatus(s: PlanStore, args: any) {
 export function planCreate(s: PlanStore, args: any) {
   const T = "plan_create";
   const who = stamp(T, args._stackmap);
-  const plan = store.createPlan(s, actorOf(who), {
+  const input = {
     title: requireString(T, "title", args.title),
     projects: stringListArg(T, "projects", args.projects),
     deliverable: deliverableArg(T, args.deliverable),
     tasks: stringListArg(T, "tasks", args.tasks),
-  });
-  return { created: plan.id, plan };
-}
-
-export function planCreateChild(s: PlanStore, args: any) {
-  const T = "plan_create_child";
-  const who = stamp(T, args._stackmap);
-  const r = store.createChild(s, actorOf(who), {
-    title: requireString(T, "title", args.title),
-    from_task: requireString(T, "from_task", args.from_task),
-    projects: stringListArg(T, "projects", args.projects),
-    deliverable: deliverableArg(T, args.deliverable),
-    tasks: stringListArg(T, "tasks", args.tasks),
-  });
+  };
+  const from_task = stringArg(T, "from_task", args.from_task);
+  // The store decides whether a plan may open here; this only routes to the right operation.
+  if (from_task === undefined) {
+    const plan = store.createPlan(s, actorOf(who), input);
+    return { created: plan.id, plan };
+  }
+  const r = store.createChild(s, actorOf(who), { ...input, from_task });
   return {
     created: r.plan.id,
     plan: r.plan,
@@ -131,13 +131,6 @@ export function planSelect(s: PlanStore, args: any) {
   const who = stamp(T, args._stackmap);
   const r = store.selectPlan(s, actorOf(who), { id: requireString(T, "id", args.id), take_over: booleanArg(T, "take_over", args.take_over, false) });
   return { active: r.plan.id, paused: r.paused, takenOverFrom: r.movedFrom, moved: r.moved, plan: r.plan };
-}
-
-export function planGet(s: PlanStore, args: any) {
-  const T = "plan_get";
-  stamp(T, args._stackmap);
-  const plan = s.get(requireString(T, "id", args.id));
-  return { plan, ancestors: ancestors(s, plan) };
 }
 
 const LIST_STATUSES = store.PLAN_STATUSES as readonly string[];

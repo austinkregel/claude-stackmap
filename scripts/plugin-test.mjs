@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AUDIT_BLOCK, AUDITOR_AGENT, ENFORCED_SKILLS } from "./deliverables.mjs";
+import { AUDIT_BLOCK, AUDITOR_AGENT } from "./deliverables.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 const root = join(scripts, "..");
@@ -44,18 +44,6 @@ function hookEntries() {
   return out;
 }
 
-/** The label a closing-block line starts with: `Label:` or `Reviewed at <`. */
-function labelOf(line) {
-  const m = /^(?:\*\*)?([A-Z][A-Za-z-]*(?: [a-z][A-Za-z-]*)*)(?::|\*\*:| <)/.exec(line.trim());
-  return m ? m[1] : null;
-}
-const labels = (lines) => [...new Set(lines.map(labelOf).filter(Boolean))].sort();
-/** Labels inside the fenced code blocks of a markdown file. */
-function fencedLabels(markdown) {
-  const out = [];
-  for (const m of markdown.matchAll(/^```[^\n]*\n([\s\S]*?)^```/gm)) out.push(...m[1].split("\n"));
-  return labels(out);
-}
 function frontmatter(markdown) {
   const m = /^---\n([\s\S]*?)\n---\n/.exec(markdown);
   const out = {};
@@ -93,13 +81,11 @@ check("guards run only before a tool call", entries.filter((e) => GUARDS.include
 const wired = new Set(entries.map((e) => e.script));
 const IMPORTS_READ_PAYLOAD = /^import \{[^}]*\breadPayload\b[^}]*\} from "\.\/hook-lib\.mjs";$/m;
 const hookScripts = readdirSync(scripts).filter((f) => f.endsWith(".mjs") && IMPORTS_READ_PAYLOAD.test(readFileSync(join(scripts, f), "utf8")));
-check("hook scripts are found by importing readPayload", hookScripts.length >= 9, hookScripts.join(", "));
+check("hook scripts are found by importing readPayload", hookScripts.length >= 7, hookScripts.join(", "));
 for (const f of hookScripts) check(`${f} is wired in hooks.json`, wired.has(f));
 
 const on = (script) => entries.filter((e) => e.script === script).map((e) => e.event).sort().join();
 check("house-rules runs on SessionStart and SubagentStart", on("house-rules.mjs") === "SessionStart,SubagentStart", on("house-rules.mjs"));
-check("skill-arm runs on UserPromptSubmit", on("skill-arm.mjs") === "UserPromptSubmit", on("skill-arm.mjs"));
-check("skill-check runs on Stop", on("skill-check.mjs") === "Stop", on("skill-check.mjs"));
 const audit = entries.find((e) => e.script === "audit-check.mjs");
 check("audit-check runs on SubagentStop", audit?.event === "SubagentStop", JSON.stringify(audit));
 if (audit?.matcher) {
@@ -197,19 +183,9 @@ if (auditorFile) {
 check("agent-transcript.mjs is a library, not a hook (never reads a payload)", !IMPORTS_READ_PAYLOAD.test(read("scripts/agent-transcript.mjs")) && !/readPayload/.test(read("scripts/agent-transcript.mjs")));
 
 const skillDirs = readdirSync(join(root, "skills")).filter((d) => existsSync(join(root, "skills", d, "SKILL.md")));
-for (const skill of ENFORCED_SKILLS) {
-  const path = `skills/${skill.name}/SKILL.md`;
-  check(`${skill.name}: ${path} exists`, existsSync(join(root, path)));
-  if (!existsSync(join(root, path))) continue;
-  check(`${skill.name}: the trigger matches /${skill.name} and /stackmap:${skill.name} only`,
-    skill.trigger.test(`/${skill.name} x`) && skill.trigger.test(`/stackmap:${skill.name}`) && !skill.trigger.test(`/${skill.name}x`) && !skill.trigger.test(`docs/${skill.name}`));
-  const md = read(path);
-  const expected = labels(skill.blocks.flat());
-  check(`${skill.name}: the closing block in SKILL.md matches the enforced block`, fencedLabels(md).join() === expected.join(), `${fencedLabels(md)} vs ${expected}`);
-}
 for (const d of skillDirs) {
-  const enforced = /\*\*Enforced\.\*\*/.test(read(`skills/${d}/SKILL.md`));
-  check(`${d}: says it is enforced exactly when it is in ENFORCED_SKILLS`, enforced === ENFORCED_SKILLS.some((s) => s.name === d));
+  // No hook enforces a skill's closing block any more, so a skill must not claim one.
+  check(`${d}: does not claim to be enforced`, !/\*\*Enforced\.\*\*/.test(read(`skills/${d}/SKILL.md`)));
 }
 
 console.log("\n-- package.json --");

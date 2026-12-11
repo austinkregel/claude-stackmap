@@ -6,8 +6,8 @@ A Claude Code plugin in five parts.
 |---|---|
 | `stackmap_*` MCP tools | Deterministic code-structure lookups — resolve an interface to its implementation and file without reading service providers |
 | `note_*` MCP tools + `recall` skill | A durable cross-session note store with provenance stamping, and typed records you can query |
-| `adversarial-auditor` agent + `review` and `double-blind` skills | Differentiated review and verification, with an agent that tries to falsify a claim against ground truth |
-| Hooks | Guards against destructive commands, truncated command output, and check-silencing edits; configurable house rules injected into every session and sub-agent; repo-freshness context, fetch sanity, and closing-block checks for the skills and the auditor |
+| `adversarial-auditor` agent | An agent that tries to falsify one claim against ground truth, with its reproducers checked against its own transcript |
+| Hooks | Guards against destructive commands, truncated command output, and check-silencing edits; configurable house rules injected into every session and sub-agent; repo-freshness context, fetch sanity, and a report check for the auditor |
 | `sm` CLI | Reusable data commands (`jsonl`, `csv`, `slice`, `wait`, `dupes`) that report their own counts instead of dropping rows quietly |
 
 `npm test` runs every suite. `npm run bench` measures note retrieval latency and rank quality.
@@ -387,11 +387,10 @@ makes the parent active again there.
 
 | Tool | Does |
 |---|---|
-| `plan_status` | this session's active plan, open tasks, parent chain, open children; paused, delivered, and draft plans |
-| `plan_create` | a root plan, made active (refused if one is already active) |
-| `plan_create_child` | a child of the active plan, pausing it at `from_task` (required) |
+| `plan_status` | this session's active plan, open tasks, parent chain, open children; paused, delivered, and draft plans. With `id`, one plan's full record with its parents |
+| `plan_create` | a root plan, made active; with `from_task`, a child of the active plan, pausing it at that task. A plan already active and no `from_task` is refused, and so is `from_task` with no active plan |
 | `plan_select` | make a plan active, pausing the current one; `take_over` moves another session's plan here |
-| `plan_get`, `plan_list` | one record with its parents; plans filtered by `status`, `project`, `owner` (`"me"`), `under` |
+| `plan_list` | plans filtered by `status`, `project`, `owner` (`"me"`), `under` |
 | `plan_add_task`, `plan_update_task` | add tasks; change text or move between `todo`, `doing`, `done` |
 | `plan_resolve_task` | set `not_needed`, `wont_deliver`, or `already_done` with your quoted words |
 | `plan_close` | close a plan and resume its parent |
@@ -429,6 +428,13 @@ fails closed.
   evaluated, even inside double quotes.
 
 ### Truncated output (`no-truncate.mjs`)
+
+The purpose: a filtered result is not evidence. A targeted `grep` piped through `wc` reports "0
+matches" as success and hides the deprecations and exceptions the full output would show. The
+block message says this in a few sentences, says the rule outranks advice to trim output to save
+tokens, and names filtering through a container or script as the same thing. It stays short because
+the agent pays tokens for it; `truncate-test` asserts a length budget. The guard does not try to
+detect those workarounds, and does not need new exemptions for them.
 
 - In a pipeline, if any later stage is a truncating filter, the stage straight after the producer
   must be `tee`: `cmd 2>&1 | tee out.log | tail` passes; `cmd | tail | tee out.log` and
@@ -513,9 +519,10 @@ briefings, commits, and keeping docs current. The injected text ends with a list
 the `guard` config, of which rules the hooks enforce.
 
 Default rule text that a guard enforces is left out while that guard is enabled, since the
-enforcement list and the guard's block message carry it: the `command-output` section
-(`noTruncate`), the dead-code bullet (`noSuppress` with the `dead-code` category), and the
-commit-message bullet (`commitMessage`). Turning the guard off brings the text back.
+enforcement list and the guard's block message carry it: the dead-code bullet (`noSuppress` with
+the `dead-code` category) and the commit-message bullet (`commitMessage`). Turning the guard off
+brings the text back. The `command-output` section is not left out, because the block message
+does not carry its point that the rule outranks advice to trim output.
 
 ```json
 "houseRules": { "enabled": true, "subagents": true, "mode": "extend", "files": [], "disable": [] }
@@ -532,7 +539,7 @@ If a configured file is missing, unreadable, or empty, a `disable` id is unknown
 exceeds Claude Code's 10,000-character limit for hook output, **nothing** is injected and the user
 is shown why.
 
-## Review, double-blind, and the auditor
+## The auditor
 
 - **`stackmap:adversarial-auditor`** tries to falsify one claim against the real code, commands,
   and tests. It runs in its own worktree (which Claude Code starts at the remote's default branch)
@@ -540,13 +547,9 @@ is shown why.
   (FALSIFIED, SURVIVED, or UNTESTED), one or more `Reproducer` groups (`Command`, `Expected`,
   `Actual`), `Tested`, `Grade`, `Unchecked`, and, for UNTESTED, `Needs`. FALSIFIED and SURVIVED must
   be graded PROVEN and carry at least one Reproducer; without one the verdict is UNTESTED.
-- **`/review`** reviews along independent axes and sends its highest-severity and reasoning-only
-  findings to the auditor. Its closing block adds an `Audited:` count.
-- **`/double-blind`** has 2–3 agents answer one falsifiable claim by different methods, blind to
-  each other, then always audits the leading answer. It closes with the claim, the base, each
-  method's grade, the audit verdict, and what remains unverified.
 
-Both skills ask which ref to use when none is named and the current branch isn't `main`.
+Use it when a finding's only evidence is reasoning, or when being wrong is expensive. Brief it with
+the claim, the evidence offered for it, and the ref to audit.
 
 `audit-check` (SubagentStop, auditor only) keeps the auditor running until its report is complete
 and every Reproducer on a FALSIFIED or SURVIVED verdict matches its own transcript
@@ -566,23 +569,15 @@ What the auditor can't fix is surfaced to the user instead of blocking:
 The message includes the auditor's report and asks the user for the missing context. The hook proves a
 command ran and printed those lines, not that it tests the claim.
 
-`skill-arm` (UserPromptSubmit) arms a session marker when a prompt invokes `/review` or
-`/double-blind`. Background-task notifications, which also arrive as prompts and carry an agent's
-output, never arm it. `skill-check` (Stop) keeps the turn going until its closing block is complete.
-
-Each hook blocks once and names what is missing; if the retry is still incomplete, the turn or agent
-ends and the user is told what is missing.
+The hook blocks once and names what is missing; if the retry is still incomplete, the agent ends
+and the user is told what is missing.
 
 ## Informational hooks
 
-`freshness` (SessionStart), `house-rules`, `fetch-sanity` (PostToolUse), `skill-arm` /
-`skill-check` (UserPromptSubmit / Stop), and `audit-check` (SubagentStop) run through
+`freshness` (SessionStart), `house-rules`, `fetch-sanity` (PostToolUse), and `audit-check` (SubagentStop) run through
 `scripts/hook-open <script.mjs>` (or `hook-open.cmd` on Windows) and fail open: a failure exits 1 with a `systemMessage` for the
 user and never blocks a session, prompt, tool result, or turn. A `git fetch` that fails at session
 start is stated in the freshness context.
-
-Per-session state (skill markers) lives in `~/.stackmap/sessions`, or under `$STACKMAP_STATE`
-when set (it must be absolute).
 
 ## Limits
 
@@ -642,7 +637,6 @@ npm run truncate-test      # no-truncate
 npm run suppress-test      # no-suppress and the suppression catalog
 npm run house-rules-test   # house rules: extend/replace/disable, and every failure path
 npm run hooks-test         # the hook-open launcher, freshness, fetch sanity, config.example.json
-npm run skill-check-test   # closing blocks for /review and /double-blind
 npm run audit-test         # the auditor's report check
 npm run cli-test           # every sm subcommand: output, counts, --json, exit codes
 npm run config-test        # config resolution, per-entry validation, scope, detection, roots, caching, add-index
@@ -694,8 +688,7 @@ scripts/
   house-rules.mjs      house rules injection
   plan-store.mjs       plans: the `plans` config section, record format, lifecycle rules (a library; types in plan-store.d.mts)
   plan-identity.mjs    stamps the calling session into every plan_* call
-  deliverables.mjs     closing blocks for the skills and the auditor, and their checks
-  skill-arm.mjs / skill-check.mjs  closing-block enforcement for /review and /double-blind
+  deliverables.mjs     the auditor's closing block and its check
   audit-check.mjs      the auditor's report check, Reproducers verified against its transcript
   agent-transcript.mjs reads a subagent transcript's Bash calls and results (a library, not a hook)
   guard, hook-open     fail-closed / fail-open wrappers (sh), each with a .cmd twin for Windows
@@ -707,7 +700,7 @@ ghidra_scripts/
 agents/
   adversarial-auditor.md
 skills/
-  recall/, review/, double-blind/
+  recall/
 house-rules/
   default.md           the shipped default ruleset
 ```

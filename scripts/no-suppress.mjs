@@ -98,14 +98,12 @@ function whatToCheck(toolName, ti, disabled) {
   return null; // not a tool this guard inspects
 }
 
+/** Read by the agent, so short: the last line stays under 300 characters (suppress-test asserts it). */
 const reasonFor = (hits) =>
   "Blocked: this edit introduces a check-silencing directive:\n" +
   hits.map(({ rule, line }) => `  - ${rule.id} (${rule.category})${line ? `: ${line}` : ""}`).join("\n") +
-  "\n\nHouse rule: never disable, skip, suppress, or relax a test, assertion, lint, or type check to " +
-  "get a green result. If the code is dead, delete it. If the check is failing, fix what it reports. " +
-  "A green result obtained by narrowing the check is not a pass.\n\n" +
-  "If you believe the check itself is wrong, stop and tell the user what it reports and why — let " +
-  "them decide. Do not silence it and continue.";
+  "\nA green result from a silenced check isn't a pass. Delete dead code; fix what the check reports. " +
+  "If you think the check is wrong, tell the user what it reports and why, and let them decide.";
 
 async function main() {
   let input;

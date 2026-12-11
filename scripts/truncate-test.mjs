@@ -15,7 +15,7 @@ let failed = 0;
 
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-truncate-"));
 const configPath = join(sandbox, "config.json");
-const env = { ...process.env, STACKMAP_CONFIG: configPath, STACKMAP_STATE: join(sandbox, "state") };
+const env = { ...process.env, STACKMAP_CONFIG: configPath };
 const setConfig = (obj) => writeFileSync(configPath, JSON.stringify(obj));
 
 function check(label, expected, payload, { raw = false, reason } = {}) {
@@ -85,6 +85,29 @@ try {
   check("pipe inside bash -c", BLOCK, bash("bash -c 'npm test | tail'"));
   check("pipe inside an unquoted heredoc expansion", BLOCK, bash("cat <<EOF\n$(npm test | tail)\nEOF"));
   check("pipe inside ${…} default", BLOCK, bash('echo "${OUT:-$(npm test | tail)}"'));
+
+  console.log("\n-- the block message is short: the agent pays tokens for every character --");
+  {
+    const r = crossSpawn.sync(guard, ["no-truncate.mjs"], { input: JSON.stringify(bash("npm test | tail -20")), encoding: "utf8", env });
+    const [, ...rest] = (r.stderr ?? "").trim().split("\n"); // the first line names the violation and varies with the command
+    const fixed = rest.join("\n");
+    if (fixed.length > 350) {
+      failed++;
+      console.log(`FAIL  the fixed part of the block message is ${fixed.length} characters, budget 350`);
+    } else {
+      console.log(`PASS  fixed part of the block message is ${fixed.length} characters (budget 350)`);
+    }
+    for (const [label, re] of [
+      ["says a filtered result is not evidence", /filtered result isn't evidence/],
+      ["says to save the full output with tee", /tee f/],
+      ["says it outranks advice to trim output for tokens", /overrides advice to trim output/],
+      ["covers filtering through a container or script", /container or script/],
+    ]) {
+      const ok = re.test(fixed);
+      if (!ok) failed++;
+      console.log(`${ok ? "PASS" : "FAIL"}  ${label}`);
+    }
+  }
 
   console.log("\n-- configuration --");
   setConfig({ guard: { noTruncate: { consumers: ["wc"] } } });

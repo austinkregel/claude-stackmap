@@ -19,7 +19,7 @@ const check = (label, cond, detail = "") => {
 
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-house-rules-"));
 const configPath = join(sandbox, "config.json");
-const env = { ...process.env, STACKMAP_CONFIG: configPath, STACKMAP_STATE: join(sandbox, "state") };
+const env = { ...process.env, STACKMAP_CONFIG: configPath };
 const setConfig = (obj) => writeFileSync(configPath, JSON.stringify(obj));
 
 function inject(event = "SessionStart", hookRunner = runner) {
@@ -58,7 +58,7 @@ try {
     check("starts with the default ruleset", r.context?.startsWith("# Working agreement"), r.context?.slice(0, 80));
     const headings = (r.context?.match(/^## /gm) ?? []).length;
     const expected = defaultIds.length - enforcedSections + 1;
-    check("every unenforced default section is present (plus the enforcement list)", defaultIds.length > 5 && enforcedSections > 0 && headings === expected, `${headings} headings, expected ${expected}`);
+    check("every unenforced default section is present (plus the enforcement list)", defaultIds.length > 5 && headings === expected, `${headings} headings, expected ${expected}`);
     check("id markers are metadata, not injected text", !r.context?.includes("<!-- id:"));
     check("enforced-by markers are metadata, not injected text", !r.context?.includes("enforced-by"));
     check("ends with the enforcement list", /tee is the command straight after the pipe/.test(enforcementList(r.context)));
@@ -73,7 +73,7 @@ try {
   setConfig({});
   {
     const r = inject();
-    check("noTruncate on: the command-output section is left out", !r.context?.includes("## Command output"));
+    check("noTruncate on: the command-output section is still stated up front (the block message alone does not carry its precedence)", r.context?.includes("## Command output") && /outranks advice to trim output/.test(r.context ?? ""));
     check("dead-code category on: the dead-code bullet is left out", !r.context?.includes("Dead code is deleted"));
     check("…and the rest of its section stays", r.context?.includes("## Never narrow the problem") && r.context?.includes("A green result obtained by narrowing"));
     check("commitMessage on: the commands bullet is left out", !r.context?.includes("Don't paste commands"));
@@ -82,10 +82,9 @@ try {
   setConfig({ guard: { noTruncate: { enabled: false }, noSuppress: { disableCategories: ["dead-code"] }, commitMessage: { enabled: false } } });
   {
     const r = inject();
-    check("noTruncate off: the command-output section comes back", r.context?.includes("## Command output"));
     check("dead-code category off: the dead-code bullet comes back", r.context?.includes("Dead code is deleted, not annotated"));
     check("commitMessage off: the commands bullet comes back", r.context?.includes("- Don't paste commands into commit messages."));
-    check("a returned section keeps its wrapped lines", /the command may not be safe to run again/.test(r.context ?? ""));
+    check("a section keeps its wrapped lines", /a container, a script, or\n\s+another language/.test(r.context ?? ""));
   }
   setConfig({ guard: { noSuppress: { enabled: false } } });
   check("noSuppress off entirely: the dead-code bullet comes back", inject().context?.includes("Dead code is deleted"));
@@ -169,16 +168,30 @@ try {
     check(`${label}: the user is told why`, pattern.test(r.systemMessage ?? ""), r.systemMessage ?? "(no systemMessage)");
   };
   setConfig({});
-  withDefault(defaultText.replace("enforced-by: noTruncate", "enforced-by: noTrunc"));
-  expectDefaultDefect("unknown enforced-by name", /unknown enforced-by name "noTrunc"/);
+  withDefault(defaultText.replace("enforced-by: commitMessage", "enforced-by: commitMess"));
+  expectDefaultDefect("unknown enforced-by name", /unknown enforced-by name "commitMess"/);
   withDefault(defaultText.replace("enforced-by: noSuppress:dead-code", "enforced-by: noSuppress:deadcode"));
   expectDefaultDefect("unknown suppression category in enforced-by", /unknown enforced-by name "noSuppress:deadcode"/);
-  setConfig({ houseRules: { disable: ["command-output"] } });
-  withDefault(defaultText.replace("enforced-by: noTruncate", "enforced-by: noTrunc"));
-  expectDefaultDefect("unknown enforced-by name in a disabled section", /unknown enforced-by name "noTrunc"/);
+  setConfig({ houseRules: { disable: ["commits"] } });
+  withDefault(defaultText.replace("enforced-by: commitMessage", "enforced-by: commitMess"));
+  expectDefaultDefect("unknown enforced-by name in a disabled section", /unknown enforced-by name "commitMess"/);
   setConfig({});
   withDefault(defaultText.replace("<!-- enforced-by: commitMessage -->\n- Don't", "<!-- enforced-by: commitMessage -->\n\n- Don't"));
   expectDefaultDefect("enforced-by line not directly above a heading or bullet", /must be directly above a "## " heading or a "- " bullet/);
+
+  // The shipped default no longer tags a whole section, so the section-level form is exercised on a copy.
+  console.log("\n-- an enforced-by tag above a heading drops the whole section while the guard is on --");
+  withDefault(defaultText.replace("## Command output", "<!-- enforced-by: noTruncate -->\n## Command output"));
+  setConfig({});
+  {
+    const r = inject("SessionStart", pluginRunner);
+    check("tagged section: left out while noTruncate is on", r.context !== null && !r.context.includes("## Command output"), r.systemMessage ?? "");
+  }
+  setConfig({ guard: { noTruncate: { enabled: false } } });
+  {
+    const r = inject("SessionStart", pluginRunner);
+    check("tagged section: back when noTruncate is off", r.context?.includes("## Command output") === true, r.systemMessage ?? "");
+  }
 
   console.log("\n-- disabled --");
   setConfig({ houseRules: { enabled: false } });

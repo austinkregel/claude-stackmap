@@ -19,7 +19,7 @@ const check = (label, cond, detail = "") => {
 };
 
 const sandbox = mkdtempSync(join(tmpdir(), "stackmap-hooks-"));
-const env = { ...process.env, STACKMAP_CONFIG: join(sandbox, "config.json"), STACKMAP_STATE: join(sandbox, "state") };
+const env = { ...process.env, STACKMAP_CONFIG: join(sandbox, "config.json") };
 writeFileSync(env.STACKMAP_CONFIG, "{}");
 const run = (script, input, extraEnv = {}) =>
   crossSpawn.sync(runner, script === null ? [] : [script], {

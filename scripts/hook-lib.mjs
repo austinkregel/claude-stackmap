@@ -12,8 +12,6 @@
  *   - Informational hooks fail open, visibly: `reportError()` emits a `systemMessage`, because
  *     stderr from a hook that exits 0 is never shown.
  */
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
 
 /** Read stdin to completion. */
 export async function readStdin() {
@@ -99,28 +97,4 @@ export function reportError(hook, err) {
   emit({ systemMessage: `stackmap ${hook}: ${message}` });
   process.stderr.write(`stackmap ${hook}: ${message}\n`);
   process.exitCode = 1;
-}
-
-/**
- * Where per-session state lives: $STACKMAP_STATE, else ~/.stackmap. A relative $STACKMAP_STATE is
- * rejected because hooks run with the project as cwd.
- */
-export function stateDir() {
-  const fromEnv = process.env.STACKMAP_STATE;
-  if (fromEnv !== undefined && fromEnv !== "") {
-    if (!isAbsolute(fromEnv)) {
-      throw new Error(`STACKMAP_STATE must be an absolute path, got "${fromEnv}"`);
-    }
-    return fromEnv;
-  }
-  return join(homedir(), ".stackmap");
-}
-
-export function sessionsDir() {
-  return join(stateDir(), "sessions");
-}
-
-/** Strip anything unsafe in a filename, so a session id cannot escape the sessions directory. */
-export function safeSessionId(id) {
-  return String(id ?? "").replace(/[^A-Za-z0-9_-]/g, "");
 }

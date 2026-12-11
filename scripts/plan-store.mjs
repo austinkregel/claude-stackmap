@@ -364,7 +364,7 @@ function build(actor, { title, projects = [], deliverable, tasks = [] }, now) {
 export function createPlan(store, actor, args, now = new Date()) {
   checkActor(actor);
   const current = activePlan(store, actor.session_id);
-  if (current) throw new PlanError(`session already has active plan "${current.id}"; open a child with plan_create_child, or close it first`);
+  if (current) throw new PlanError(`session already has active plan "${current.id}"; pass from_task to plan_create to open a child, or close it first`);
   const plan = build(actor, args, now);
   store.save(plan);
   return plan;
@@ -374,7 +374,7 @@ export function createPlan(store, actor, args, now = new Date()) {
 export function createChild(store, actor, args, now = new Date()) {
   checkActor(actor);
   const parent = activePlan(store, actor.session_id);
-  if (!parent) throw new PlanError("session has no active plan to open a child from; use plan_create");
+  if (!parent) throw new PlanError("session has no active plan to open a child from; omit from_task to create a root plan");
   requireOwner(parent, actor);
   if (!str(args.from_task)) throw new PlanError(`from_task: required — the task of "${parent.id}" to resume when the child closes`);
   const task = findTask(parent, args.from_task);
