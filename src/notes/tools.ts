@@ -83,8 +83,8 @@ export function noteWrite(store: NoteStore, args: any, rootsFor: RootsFor) {
   }
   return {
     written: id,
-    path: `${store.directory}/${id}.md`,
-    ...(record ? { dataPath: `${store.directory}/${id}.json`, schema: record.schema, schemaVersion: record.version } : {}),
+    path: store.pathFor(id),
+    ...(record ? { dataPath: store.dataPathFor(id), schema: record.schema, schemaVersion: record.version } : {}),
     replaced: Boolean(existing),
     stampedFiles: note.files.length,
     supersededNotes: linked,
