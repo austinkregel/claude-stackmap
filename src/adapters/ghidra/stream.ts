@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
 
 /**
  * Read a Ghidra export without holding it in memory: the file is one JSON object whose values are
@@ -21,11 +21,21 @@ export interface ExportHandlers {
   section?(key: string): void;
 }
 
+/**
+ * Resolves or rejects only once the file is closed. A stream left to close itself is still open for a
+ * moment after a read that was refused part-way, and Windows won't let Ghidra's next export replace a
+ * file that is open.
+ */
 export async function readExport(path: string, handlers: ExportHandlers): Promise<void> {
   const scanner = new ExportScanner(handlers, path);
-  const stream = createReadStream(path, { encoding: "utf8", highWaterMark: 1 << 20 });
-  for await (const chunk of stream) scanner.push(chunk as string);
-  scanner.end();
+  const file = await open(path, "r");
+  try {
+    const stream = file.createReadStream({ encoding: "utf8", highWaterMark: 1 << 20, autoClose: false });
+    for await (const chunk of stream) scanner.push(chunk as string);
+    scanner.end();
+  } finally {
+    await file.close();
+  }
 }
 
 const isSpace = (c: string) => c === " " || c === "\t" || c === "\n" || c === "\r";
