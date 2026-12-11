@@ -43,7 +43,7 @@ node scripts/audit-test.mjs         # the auditor's report check, Reproducers ag
 node scripts/cli-test.mjs           # every sm subcommand through bin/sm: output, counts, --json, exit codes
 node scripts/config-test.mjs        # config resolution, per-entry validation, scope, detection, roots, cache, addIndex  (needs dist/)
 node scripts/extract-test.mjs       # PHP extractors + adapter wiring, several roots, inline fixtures  (needs dist/)
-node scripts/notes-test.mjs         # note store: supersession, drift, stamps across roots, file format, typed notes, note_query, tokenizer  (needs dist/)
+node scripts/notes-test.mjs         # note store: supersession, drift, stamps across roots, file format, migration, typed notes, note_query, tokenizer  (needs dist/)
 node scripts/plans-test.mjs         # plan store: plans config section, record validation, nesting, ownership, final states, closing, plan-mode import
 node scripts/smoke.mjs              # every MCP tool over stdio: scope, aliases, duplicates, add-index, typed notes, notesDir change, plan tools, a plan-mode import through the hooks, plus a no-config server  (needs dist/)
 ```
@@ -411,7 +411,7 @@ project runs `ghidra_scripts/StackmapExport.java` itself, read-only, and stackma
 it writes. plugin-test enforces this: the script must be the only Java file shipped and must call none
 of Ghidra's mutators.
 
-- **Format lockstep.** `FORMAT_VERSION` (now 3) in the script must equal the one in
+- **Format lockstep.** `FORMAT_VERSION` (now 4) in the script must equal the one in
   `src/adapters/ghidra/format.ts`; plugin-test reads both from source. Bump it whenever the export's
   shape changes — an export of another version is refused with both numbers, never read halfway.
 - **The export.** One JSON file per program, written beside the `.gpr` through a temporary file and a
@@ -433,10 +433,23 @@ of Ghidra's mutators.
   references, and for data what references it.
 - **The value is exported whole** and cut per call by `max_bytes`, with the cut reported. Struct and array
   values are rendered from their components, because Ghidra's own rendering of them is empty.
+- **A function's normalized hash** (user decision) is what a note about a function is stamped with: sha256
+  over its instructions in address order, mnemonic plus operands, with addresses and relocated or
+  referenced operands masked. `src/adapters/ghidra/normalize.ts` holds the rules and computes it while the
+  index is built. The export script can't be tested without Ghidra, so it only reports, per instruction,
+  each number that may be masked and where it is in the text; a position that isn't a number is refused.
+  - Within a masked operand, registers are kept, and only the scalar that is the referenced address is
+    masked when there is one. A branch to the function's own instruction keeps that instruction's index.
+    Stack and register references don't mask.
+  - A function with no instructions has a null hash and can't be stamped.
+  - Changing the rules makes every function stamp ever written read as `changed`. Don't do it silently.
+- **Exports are re-read when they change.** Every lookup compares the export files with the open indexes
+  and reopens them all when any was added, removed, or rewritten, closing the old handles first.
 - **Never parse an export whole.** `stream.ts` hands over one array element at a time; `index-build.ts`
   turns it into SQLite beside the export (`<export>.sqlite`). Measured on a 29k-function program: the
   export is 201 MB, `JSON.parse` of it costs 1.2 GB, and the streaming index build costs 6.5 s and
-  327 MB. Bump `INDEX_VERSION` (now 3) when the tables change; the index records the export's size and
+  327 MB (format 2). On a synthetic 1.45M-instruction export, hashing took the build from 4.9 s to 8.2 s
+  and the export from 114 MB to 137 MB. Bump `INDEX_VERSION` (now 4) when the tables change; the index records the export's size and
   mtime and is rebuilt when either differs.
 - **Staleness is the program's own database file**, the newest `db.<N>.gbf` in the folder that
   `idata/~index.dat` maps its file id to. **Do not compare timestamps across the project:** a read-only
@@ -448,14 +461,29 @@ of Ghidra's mutators.
 
 ### Note store: provenance and caching invariants
 
-`src/notes/store.ts` writes notes in frontmatter format 2 (a `format: 2` line, every value JSON);
-change `serialize` and `parseFormat2` in lockstep. `parseLegacy` only reads the older format; a note
-is rewritten as format 2 on its next write.
-- Both parsers are strict: an unknown key, a key given twice, or a line that isn't a key is an error.
+`src/notes/store.ts` writes notes in frontmatter format 3 (a `format: 3` line, every value JSON, a
+`files:` and a `functions:` list, always both); change `serialize` and `parseJsonFormat` in lockstep.
+Formats 1 (`parseLegacy`) and 2 are read only to migrate them, and their parsers go in a later release
+(user decision).
+- **Migration** happens in `load()`, the first time an old note is read. The format 3 copy is written to a
+  temporary file, read back, and deep-compared with the parsed original, body byte for byte, before the
+  rename. It changes no field, timestamps included, and never touches a data file.
+  - When the copy differs, can't be written, or the original isn't valid UTF-8, the original stays, is
+    served, and is listed by `notMigrated()`, which the note tools return. `getForUpdate()` refuses such a
+    note, so an update can't replace it with the copy that failed. A malformed note is never rewritten.
+  - The original's bytes are compared again right before the rename; if another session wrote the note
+    meanwhile, its version is kept and read instead.
+  - `scan()` caches a migrated note under the new file's stat key, taken from the temporary file.
+- The body is everything between the blank line after the frontmatter and the final newline, never
+  trimmed by the parser, so migration can't lose whitespace.
+- Every parser is strict: an unknown key, a key given twice, or a line that isn't a key is an error.
 - `parseLegacy` requires exactly what every older writer emitted: all nine keys, a bare-word status,
   quoted strings, `[..]` lists of quoted strings, and path, sha256, and at on every stamp. Never add
-  a default for something missing. `note_write` content-hashes every file the note is about;
-`drift()` re-hashes at read time.
+  a default for something missing.
+
+`note_write` content-hashes every file the note is about, and `drift()` re-hashes at read time. A Ghidra
+export must never be stamped as a file: it holds `exported_at` and `export_seconds`, so it changes on
+every export.
 
 A file that can't be read as a note is never skipped: `scan()` lists it in `malformed()`, every note
 tool returns it as `malformedFiles`, and `get()` throws for it. That includes an unknown status, a data
@@ -503,6 +531,19 @@ Stamps and drift resolve against the roots of the project named in the note's ow
 - A relative path is stamped in the one root that holds it. In two roots it is an error. With no
   resolvable project it is an error (absolute paths need none).
 - Drift reports `unresolved`, with a reason, when the project or alias can't be found.
+
+Function stamps (`src/notes/functions.ts`) are taken from and compared with the note's own project, which
+must provide the `functions` capability (user decisions):
+- A function is identified by its name, unless its symbol source is `DEFAULT`: that name is only its
+  address, so its entry identifies it.
+- `unchanged`, `changed`, `moved` (by name, same hash, new entry), `renamed` (name gone, same hash at the
+  entry), `missing`, `unresolved`. Functions that merely share the hash are listed as `candidates`, never
+  chosen: small stubs share hashes. Several functions with the name are told apart by the entry, then the
+  hash, and are otherwise `unresolved`.
+- `moved` and `renamed` are the same code, so they neither demote a note nor raise its caveat.
+- A stale export is still compared, and flagged `stale_export` with `stale_reason`.
+- `index.ts` opens the projects a call needs (`functionRepos`, `openFunctions`) through the registry's
+  adapter before the synchronous note tool runs. Never open an adapter or an index from `src/notes/`.
 
 ### `sm` CLI: verified counts, not silent drops
 
