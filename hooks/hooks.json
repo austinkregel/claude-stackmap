@@ -87,7 +87,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "WebFetch|mcp__.*fetch.*|mcp__.*read.*",
+        "matcher": "^(?:WebFetch|mcp__.*fetch.*)$",
         "hooks": [
           {
             "type": "command",
