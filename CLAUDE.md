@@ -435,14 +435,15 @@ of Ghidra's mutators.
   each thunk and what it stands for, and every instruction's call reference. `function_callees` alone
   loses calls, because Ghidra's `getCalledFunctions` leaves out a call to an address with no function and
   a thunk jumps instead of calling. Callers are the same edges backwards, never `refs_to`, which the
-  script reads with `getReferencesTo`.
+  script reads with `getReferencesTo`; only the `other_references` marker counts from that list.
   - What can't be followed is a marker on the node it stops at, or a caveat. Don't add a way to stop
     without one. The one known gap is in the export: it counts unresolved computed calls, but not
     unresolved computed jumps, which a tail call can be.
   - `max_nodes` counts every node, `seen` ones included. The walk is breadth-first and goes on past the
     cap to count what was left out, so that number is exact.
-  - A `callgraph` answer leaves out the function's record unless `details` is true: a popular function's
-    caller list alone is far larger than the tree (530 KB for 4,096 callers, against 7 KB for 100 nodes).
+  - A `callgraph` answer leaves out the function's record unless `details` is true, because a popular
+    function's record is far larger than the tree. On a synthetic 29k-function export, the record of a
+    function listing 4,096 callers was 530 KB, against 7 KB for a 100-node tree.
 - **The value is exported whole** and cut per call by `max_bytes`, with the cut reported. Struct and array
   values are rendered from their components, because Ghidra's own rendering of them is empty.
 - **A function's normalized hash** (user decision) is what a note about a function is stamped with: sha256
