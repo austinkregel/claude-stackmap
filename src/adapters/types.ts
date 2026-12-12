@@ -196,6 +196,62 @@ export interface CompiledFunction {
   /** Comments in the body at addresses that are no instruction, such as a jump table; absent when none. */
   other_comments?: CompiledComment[];
   related_comments?: RelatedComment[];
+  callgraph?: CallGraph;
+}
+
+/** Which way to walk the calls from a matched function, how far, and how many nodes to show. */
+export interface CallGraphQuery {
+  direction: "callees" | "callers";
+  /** Calls between the matched function and the farthest one shown. */
+  depth: number;
+  /** Every node counts, the matched function and repeats included, since each takes room in the answer. */
+  maxNodes: number;
+}
+
+/**
+ * One function in a call graph. It carries only what identifies it, plus the markers that apply, so a
+ * node with no marker and no children was followed, and the export has no calls for it.
+ */
+export interface CallGraphNode {
+  /** Null for a function outside the program and for an address where no function starts. */
+  name: string | null;
+  entry: string;
+  /** Already in the tree, at the same depth or nearer the root; its calls and markers are there. */
+  seen?: true;
+  /** A thunk. What it stands for is followed as its callee. */
+  thunk?: true;
+  /** An imported function: outside the program, and the export has no name for it. */
+  external?: true;
+  /** A call to an address inside the program where Ghidra has no function. */
+  no_function?: true;
+  /** Callees only: calls through a pointer whose target the export doesn't know. */
+  computed_calls_unresolved?: number;
+  /** Callees only: other functions this one jumps to, which are not followed. A tail call can look like this. */
+  jumps_to_functions?: number;
+  /** Callers only: calls from code that is in no function. */
+  calls_outside_functions?: number;
+  /** Callers only: references that aren't calls, from places that aren't its callers: jumps, and pointers to it. */
+  other_references?: number;
+  /** Direct callees or callers that are not listed here, because of `depth` or `max_nodes`. */
+  not_shown?: number;
+  callees?: CallGraphNode[];
+  callers?: CallGraphNode[];
+}
+
+export interface CallGraph {
+  nodes: number;
+  /** Present when `max_nodes` cut the tree: how many functions within `depth` are nowhere in it. */
+  cut?: { max_nodes: number; functions_left_out: number };
+  tree: CallGraphNode;
+}
+
+/** A match when only its call graph was asked for. */
+export interface CallGraphMatch {
+  program: string;
+  root: string;
+  name: string;
+  entry: string;
+  callgraph: CallGraph;
 }
 
 /** One reference to or from a data item. `function` and `data` name what is at its other end. */
@@ -334,8 +390,19 @@ export interface FunctionSnapshot {
   warnings: string[];
 }
 
+export interface FunctionQuery {
+  name?: string;
+  address?: string;
+  limit: number;
+  context: number;
+  relatedComments: boolean;
+  callgraph?: CallGraphQuery;
+  /** With `callgraph`: return each match's whole record beside its tree, instead of the tree alone. */
+  details?: boolean;
+}
+
 export interface FunctionLookup {
-  getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }>;
+  getFunction(query: FunctionQuery): Promise<{ matches: Array<CompiledFunction | CallGraphMatch>; total: number; caveats: string[] }>;
   /** The index's functions as its exports are now, which is what a note's function stamps compare with. */
   snapshot(): Promise<FunctionSnapshot>;
 }
