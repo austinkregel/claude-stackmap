@@ -154,6 +154,7 @@ if (planImport[0]?.matcher) {
     re.test("ExitPlanMode") && !["xExitPlanMode", "ExitPlanModeX", "EnterPlanMode", "mcp__x__ExitPlanMode"].some((t) => re.test(t)), planImport[0].matcher);
 }
 check("plan-store.mjs is a library, not a hook (never reads a payload)",!/readPayload/.test(read("scripts/plan-store.mjs")));
+check("user-quote.mjs is a library, not a hook (never reads a payload)", !/readPayload/.test(read("scripts/user-quote.mjs")));
 
 console.log("\n-- launchers --");
 // Git records the executable bit, so it's read from the index: that works on a Windows checkout too.
