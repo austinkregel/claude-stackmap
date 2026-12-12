@@ -5,9 +5,9 @@
  */
 import { execFileSync } from "node:child_process";
 import crossSpawn from "cross-spawn";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { delimiter, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const guard = join(dirname(fileURLToPath(import.meta.url)), "guard");
@@ -19,10 +19,16 @@ const configPath = join(sandbox, "config.json");
 const env = { ...process.env, STACKMAP_CONFIG: configPath };
 const setConfig = (obj) => writeFileSync(configPath, JSON.stringify(obj));
 
-function run(payload, { raw = false, script = "guard.mjs" } = {}) {
+function run(payload, { raw = false, script = "guard.mjs", pathFirst } = {}) {
   const args = script === null ? [] : [script];
-  const r = crossSpawn.sync(guard, args, { input: raw ? payload : JSON.stringify(payload), encoding: "utf8", env });
-  return { code: r.status, out: r.stdout ?? "", err: r.stderr ?? "" };
+  const runEnv = { ...env };
+  if (pathFirst !== undefined) {
+    const key = Object.keys(runEnv).find((k) => k.toUpperCase() === "PATH"); // `Path` on Windows
+    runEnv[key] = pathFirst + delimiter + runEnv[key];
+  }
+  const started = performance.now();
+  const r = crossSpawn.sync(guard, args, { input: raw ? payload : JSON.stringify(payload), encoding: "utf8", env: runEnv });
+  return { code: r.status, out: r.stdout ?? "", err: r.stderr ?? "", ms: Math.round(performance.now() - started) };
 }
 
 // Every expected block must be the rule firing, not a crash: fail-closed checks pass their own `reason`.
@@ -33,10 +39,12 @@ function check(label, expected, payload, opts = {}) {
   const reason = opts.reason ?? (expected === BLOCK ? RULE_BLOCK : null);
   let ok = r.code === expected;
   if (ok && reason) ok = reason.test(r.err);
+  if (opts.longerThan !== undefined && r.ms <= opts.longerThan) ok = false;
+  if (opts.within !== undefined && r.ms >= opts.within) ok = false;
   if (!ok) failed++;
   const verdict = r.code === BLOCK ? "BLOCK" : r.code === ALLOW ? "allow" : `exit ${r.code}`;
   console.log(`${ok ? "PASS" : "FAIL"}  ${verdict.padEnd(5)} ${label}`);
-  if (!ok) console.log(`        expected ${expected}${reason ? ` matching ${reason}` : ""}, stderr: ${r.err.trim().slice(0, 240)}`);
+  if (!ok) console.log(`        expected ${expected}${reason ? ` matching ${reason}` : ""}${opts.longerThan ? ` after ${opts.longerThan} ms` : ""}${opts.within ? ` within ${opts.within} ms` : ""}, took ${r.ms} ms, stderr: ${r.err.trim().slice(0, 240)}`);
 }
 
 const bash = (command, cwd = sandbox) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", cwd, tool_input: { command } });
@@ -126,6 +134,38 @@ try {
   check("guard.enabled=false turns off destructive rules", ALLOW, bash("git merge origin/main"));
   check("…but not the separately-enabled commit-message rule", BLOCK, bash('git commit -m "then git push"', repo));
   setConfig({});
+
+  console.log("\n-- slow lookups: one time limit for all of them, inside the hook's timeout --");
+  {
+    const root = join(dirname(guard), "..");
+    const deadline = Number(/^const LOOKUP_DEADLINE_MS = ([\d_]+);$/m.exec(readFileSync(join(root, "scripts", "guard.mjs"), "utf8"))[1].replaceAll("_", ""));
+    const entry = JSON.parse(readFileSync(join(root, "hooks", "hooks.json"), "utf8")).hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args[0] === "guard.mjs");
+    const hookTimeout = entry.timeout * 1000;
+    const oldLimit = 3000; // a cold Windows machine needed longer than this to list git's commands
+
+    // Ignores SIGTERM, so the check past the limit also proves the guard doesn't wait for the command to agree to stop.
+    const stub = join(sandbox, "slow-list.mjs");
+    writeFileSync(stub, 'process.on("SIGTERM", () => {});\nsetTimeout(() => console.log("push"), Number(process.argv[2]));\n');
+    const slowList = (ms) => setConfig({ guard: { commitMessage: { commands: [{ name: "git", listCommand: [process.execPath, stub, String(ms)] }] } } });
+
+    slowList(oldLimit + 1000);
+    check("a subcommand list slower than 3 s but inside the limit is waited for", ALLOW, bash('git commit -m "Merge later; git is implied"', repo), { longerThan: oldLimit });
+    slowList(hookTimeout + 5000);
+    check("a subcommand list past the limit fails closed before the hook times out", BLOCK, bash('git commit -m "Merge later; git is implied"', repo), { reason: /did not finish in time/, within: hookTimeout });
+    setConfig({});
+
+    // A slow `git`: node under that name, which runs the file in its cwd named by its first argument.
+    // Each branch lookup fits the limit alone; the two together don't.
+    const bin = join(sandbox, "bin"), slowRepo = join(sandbox, "slow-repo");
+    mkdirSync(bin);
+    mkdirSync(slowRepo);
+    if (process.platform === "win32") copyFileSync(process.execPath, join(bin, "git.exe"));
+    else symlinkSync(process.execPath, join(bin, "git"));
+    const each = deadline * 0.6;
+    writeFileSync(join(slowRepo, "symbolic-ref"), `setTimeout(() => process.exit(1), ${each});\n`);
+    writeFileSync(join(slowRepo, "rev-parse"), `setTimeout(() => console.log("main"), ${each});\n`);
+    check("branch lookups that together pass the limit fail closed, not as 'no branch'", BLOCK, bash("git commit -m wip", slowRepo), { pathFirst: bin, reason: /rev-parse.* did not finish in time/ });
+  }
 
   console.log("\n-- failure paths: the guard must fail CLOSED --");
   check("malformed JSON on stdin", BLOCK, "{not json", { raw: true, reason: /unreadable hook payload/ });
