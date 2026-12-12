@@ -282,7 +282,7 @@ const TOOLS = [
         ...SCOPE_ARG,
         name: { type: "string", description: "Function name. An exact match ranks first, then names containing it (Ghidra names carry namespaces and templates)." },
         address: { type: "string", description: "Entry address, or any address inside the body, as hex (0x401080). Pass this or 'name', not both." },
-        limit: { type: "number", description: "Max functions per project (default 5; each carries its pseudocode, or its own tree with callgraph)." },
+        limit: { type: "number", description: "Max functions per project: default 5, each with its pseudocode, or 1 with callgraph, each with its own tree. `total` counts every match." },
         disassembly: { type: "number", description: "Instructions of the body to include, from the entry, each with its comments (default 0 = none)." },
         related_comments: { type: "boolean", description: "Also return the comments (repeatable ones included) at the data and functions this function references, each with its address and kind (default false)." },
         callgraph: {
@@ -686,10 +686,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (req.params.name === "stackmap_get_function") {
       const tool = "stackmap_get_function";
       const [name, address] = oneOf(tool, "name", "address");
-      const limit = countArg(tool, "limit", args.limit, 5, 1);
+      const callgraph = callGraphArg(tool, args.callgraph);
+      // A loose name can match several functions, and each tree can be thousands of characters.
+      const limit = countArg(tool, "limit", args.limit, callgraph ? 1 : 5, 1);
       const disassembly = countArg(tool, "disassembly", args.disassembly, 0, 0);
       const relatedComments = booleanArg(tool, "related_comments", args.related_comments, false);
-      const callgraph = callGraphArg(tool, args.callgraph);
       const details = booleanArg(tool, "details", args.details, false);
       if (args.details !== undefined && !callgraph) throw new Error(`${tool}: 'details' goes with 'callgraph'; without it, a function's details are always returned.`);
       const needsDetails = [disassembly > 0 && "disassembly", relatedComments && "related_comments"].filter(Boolean);
@@ -698,9 +699,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       const results = await acrossScopeAsync(config, scope, (adapter, idx) =>
         requireCapability(adapter, "functions", idx.name, tool).getFunction({ name, address, limit, context: disassembly, relatedComments, callgraph, details }));
-      const answer = { scope: scope.map((s) => s.name), caveats, results };
-      // A tree nests a level per call, so indenting it would take more room than its functions do.
-      return text(callgraph ? JSON.stringify(answer) : answer);
+      return text({ scope: scope.map((s) => s.name), caveats, results });
     }
 
     if (req.params.name === "stackmap_get_type") {
