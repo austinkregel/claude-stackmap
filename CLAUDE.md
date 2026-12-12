@@ -91,9 +91,12 @@ Windows. The pairs are `scripts/launch`, `scripts/guard`, `scripts/hook-open`, a
   launcher reports the version instead of `dist/` failing on an import.
 - **Change both twins together.** They share script-name validation, messages' meaning, and exit
   codes.
-- **Wiring.** `.mcp.json` and `hooks.json` name the extensionless path. Hooks use exec form
+- **Wiring.** `plugin.json` and `hooks.json` name the extensionless path. Hooks use exec form
   (`"command": "${CLAUDE_PLUGIN_ROOT}/scripts/guard"`, `"args": ["guard.mjs"]`): shell-form hooks need
   Git Bash on Windows, and Claude Code refuses to run them without it.
+- **No `.mcp.json`.** The server is declared in `plugin.json`. Claude Code also loads a `.mcp.json` as the
+  config of the folder it is in, without `CLAUDE_PLUGIN_ROOT`, so sessions opened in this repo got a
+  second `stackmap` server that failed to start. plugin-test checks the file stays gone.
 - **Never** replace a launcher with a bare `node` command or a shell-form command.
 - **Line endings.** `.gitattributes` keeps text LF and `*.cmd` CRLF. The `.cmd` files stay ASCII.
   plugin-test checks both twins, the git executable bit, and line endings.
