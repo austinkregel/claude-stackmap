@@ -462,8 +462,9 @@ const KIND_SETS: Record<string, EdgeKind[]> = {
   all: ["container", "contextual", "extension", "declaration"],
 };
 
+/** Compact on purpose: indentation is context the model pays for on every answer and doesn't need. */
 function text(value: unknown) {
-  return { content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] };
+  return { content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }] };
 }
 function failure(message: string) {
   return { content: [{ type: "text" as const, text: message }], isError: true };
