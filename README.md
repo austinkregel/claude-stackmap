@@ -160,6 +160,7 @@ adapter.
   - A stamp in an alias records that alias. If the alias is later removed, drift reports the file as
     `unresolved`, with the reason.
   - `note_write` with relative files and no resolvable project is an error.
+  - A function stamp in an alias records that alias too.
 
 ## Tools
 
@@ -280,6 +281,16 @@ its `program` and `root`. `name` matches exactly first, then any name containing
 an entry or any address inside a body. A function whose pseudocode is missing carries `decompile` and
 `decompile_error`.
 
+`hash` identifies what the function's code does, without where it is: sha256 over its instructions in
+address order, each as its mnemonic and operands.
+- **Masked:** every address, and the numbers in an operand that has a memory or external reference or that
+  a relocation writes into. When one of those numbers is the referenced address itself, only it is
+  masked, so the scale in `[ECX*0x4 + 0x402000]` still counts.
+- **Kept:** mnemonics, registers, operand sizes, stack offsets, and every other constant. A branch within
+  the function keeps which instruction it goes to.
+- So relinking or moving the function leaves the hash alone, and changing an instruction, a register or a
+  constant changes it. It is `null` for a function with no instructions in the export.
+
 Comments are the analyst's own, from the Ghidra project:
 - `plate_comment` and `repeatable_comment` are the ones at the entry.
 - Each instruction in `disassembly` carries the other comments at its address in `comments`, marked
@@ -361,7 +372,8 @@ analyzeHeadless <project dir> <project name> -process <program> -readOnly -noana
 - **After an upgrade, export again.** An export written by an older version of the script is refused,
   naming both format versions, rather than read halfway.
 - **The index.** On first use stackmap builds `<export>.sqlite` beside the export by streaming it, and
-  rebuilds it whenever the export changes. A 201 MB export indexes in about 7 seconds.
+  rebuilds it on the next call after the export changes. Indexing takes seconds: about 8 for 1.45 million
+  instructions (a 137 MB synthetic export).
 - **Staleness.** Each export records its program's database file. Saving that program in Ghidra makes
   every later answer carry a stale caveat naming what changed; the answer still comes, because it is
   evidence of what the project said. If the project can't be read, the caveat says freshness is unknown.
@@ -375,9 +387,20 @@ Notes are conclusions that outlive a session. Each one is a markdown file in `no
 also has a data file beside it. Every note tool reports files in `notesDir` that can't be read as
 notes under `malformedFiles`, rather than skipping them.
 
+Notes are written in **format 3**. A note in an older format is rewritten as format 3 the first time it is
+read. The rewritten copy is read back and compared with the original, every field and the body byte for
+byte, before it takes the original's place. If that fails, the original stays as it is, is still served,
+and is listed under `notMigrated` with the reason; updating it is refused until it is fixed. An older
+stackmap can't read format 3 and reports such notes as malformed, so restart sessions that still run one.
+
 ### `note_write`
-`{ title, body, files?, tags?, repo?, status?, supersedes?, id?, verified_on?, schema?, data? }`
+`{ title, body, files?, functions?, tags?, repo?, status?, supersedes?, id?, verified_on?, schema?, data? }`
 - `files` are content-hashed when the note is written, so a later read can report drift.
+- `functions` are compiled functions the note is about: `[{ program, function, root? }]`, with the
+  program's path in its Ghidra project (`/game.exe`) and the function's exact name or entry address.
+  `repo` must name a Ghidra project. Each is stamped with its `hash`, so the note goes stale when that
+  function changes, not whenever the program is exported again. `root` is only needed when two roots hold
+  the program. A name several functions share is an error; pass the entry address.
 - `supersedes` ids must exist; they are demoted and back-linked.
 - `id` defaults to a slug of the title. Passing an existing id updates that note. An id containing
   `/`, `\`, or `..` is an error.
@@ -393,6 +416,22 @@ notes under `malformedFiles`, rather than skipping them.
 with `caveat`, `drift`, and `schema`. Typed notes are searchable by every key and value in their data:
 numbers, hex values, and short tokens like `u32` are kept whole, and dotted or dashed values also match
 by their parts (`CRC-32` → `crc`, `32`).
+
+`drift` has one entry per stamped file and function. `note_get` and `note_query` return the same.
+
+| `state` | A file | A function |
+|---|---|---|
+| `unchanged` | same content | same hash |
+| `changed` | other content | found, with another hash |
+| `moved` | — | found by name with the same hash, at `new_entry` |
+| `renamed` | — | its name is gone; the function at its entry has the same hash, as `new_name` |
+| `missing` | no such file | not found; `candidates` lists up to ten functions with the same hash, of `candidate_count` |
+| `unresolved` | its project or alias can't be found | the project or export can't be found or read, or several functions have the name and none can be told to be it; `reason` says which |
+
+A function with a name of its own is looked up by that name; one Ghidra named (`FUN_00401000`) by its
+entry address. A moved or renamed function has the code it had, so it doesn't demote the note. A function
+compared with an export older than the Ghidra project carries `stale_export: true` and `stale_reason`
+(`"unknown"` when that can't be checked).
 
 ### `note_get`, `note_supersede`
 `note_get { id }` returns the note, its drift, and for a typed note its record and `validation`.
@@ -728,6 +767,11 @@ start is stated in the freshness context.
 - **Data labels on code, external symbols, and unlabeled data aren't data answers.** `stackmap_get_data`
   covers every label that isn't on an instruction, including ones Ghidra generates (`DAT_…`, `s_…`), and
   a lookup that finds nothing says how many labels it leaves out.
+- **A function's hash sees what Ghidra resolved.** An address Ghidra has neither a reference nor a
+  relocation for is hashed as a plain constant, so relinking can change the hash: the upper half of an
+  address built by two instructions (PPC `lis`, ARM `movw`/`movt`), or a TOC offset it didn't resolve. A
+  reference added to or removed from an operand changes it too. In the other direction, calling a
+  different function or reading a different global leaves it alone, because addresses are masked.
 - **No byte-pattern search for compiled programs.** An export carries instructions, strings, pointers
   and types, not raw memory.
 - **A zero-length member is reported as such.** Ghidra can report a struct ending in a flexible array as
@@ -759,8 +803,8 @@ npm run audit-test         # the auditor's report check
 npm run cli-test           # every sm subcommand: output, counts, --json, exit codes
 npm run config-test        # config resolution, per-entry validation, scope, detection, roots, caching, add-index
 npm run extract-test       # PHP extractors + adapter wiring, including several roots, on inline fixtures
-npm run notes-test         # note store and file format, stamps across roots, typed notes, note_query, the data tokenizer
-npm run ghidra-test        # the export reader, the SQLite index, staleness, and the adapter, on inline fixtures
+npm run notes-test         # note store, file format and migration, stamps across roots, typed notes, note_query, the data tokenizer
+npm run ghidra-test        # the export reader, the SQLite index, function hashes and note stamps, staleness, and the adapter, on inline fixtures
 npm run plans-test         # the plan store: config section, validation, nesting, ownership, closing, plan-mode import
 npm run smoke              # every MCP tool over stdio on Laravel fixtures, including scope, aliases, plans, and failure paths
 ```
@@ -777,7 +821,9 @@ src/
   config.ts            config schema (per-entry validation), resolution, project and scope selection, adding a project
   index.ts             MCP server — tool definitions, argument checks, and dispatch
   args.ts              tool argument type checks: numbers, strings, string lists, booleans
-  notes/store.ts       note files and typed data files, file stamping, drift, caching
+  notes/store.ts       note files and typed data files, migration from older formats, file stamping, file drift, caching
+  notes/functions.ts   stamps on compiled functions, and how they compare with the current export
+  notes/drift.ts       a note's drift over all its stamps, and the caveats it raises
   notes/search.ts      BM25 over an inverted index, and the data tokenizer
   notes/schemas.ts     the shipped typed-note schemas and record validation
   notes/query.ts       note_query filters: parsing against a schema, and matching
@@ -793,7 +839,7 @@ src/
   adapters/laravel.ts  Laravel adapter, across a project's roots
   adapters/registry.ts stack detection, root resolution, adapter caching, capability checks
   adapters/scope.ts    runs a query across the projects in scope, one outcome each
-  adapters/ghidra/     compiled programs: the export format, its streaming reader, the SQLite index, staleness, and the adapter
+  adapters/ghidra/     compiled programs: the export format, its streaming reader, the SQLite index, function hashes, staleness, and the adapter
   adapters/walk.ts     directory walker honouring excludes, reporting what it couldn't walk
 scripts/
   hook-lib.mjs         hook wire protocol: deny, block, context, visible errors, state dir

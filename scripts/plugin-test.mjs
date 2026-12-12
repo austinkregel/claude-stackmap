@@ -208,6 +208,7 @@ console.log("\n-- ghidra export format --");
     "setName(", "setNoReturn(", "setComment(", "createFunction(", "createData(", "clearListing(", "addEntryPoint(", "setDataType(",
     "clearComments(", "createLabel(", "setPrimary(", "setSource(", "addMemoryReference(", "removeAllReferencesFrom(", "setDescription(",
     "startTransaction(", "openTransaction(", "withTransaction(",
+    "getRelocationTable().add(", "setFallThrough(", "setFlowOverride(", "setLengthOverride(", "addOperandReference(", "addMnemonicReference(",
   ];
   const used = mutators.filter((m) => java.includes(m));
   check("the export script calls nothing that would modify the program", used.length === 0, used.join(", "));

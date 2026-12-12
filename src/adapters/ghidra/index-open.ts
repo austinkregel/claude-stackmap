@@ -19,10 +19,15 @@ export interface OpenIndex {
 
 export const indexPathFor = (exportPath: string) => `${exportPath}.sqlite`;
 
+/** Whether an index with this meta was built from the export file as it is now. False when the file is gone. */
+export function indexMatches(meta: Map<string, unknown>, exportPath: string): boolean {
+  const stat = statSync(exportPath, { throwIfNoEntry: false });
+  return stat !== undefined && Number(meta.get("export_mtime_ms")) === stat.mtimeMs && Number(meta.get("export_size")) === stat.size;
+}
+
 export async function openIndex(exportPath: string): Promise<OpenIndex> {
   if (!existsSync(exportPath)) throw new Error(`stackmap: the Ghidra export ${exportPath} is missing`);
   const indexPath = indexPathFor(exportPath);
-  const stat = statSync(exportPath);
   let reason: string | null = null;
   if (!existsSync(indexPath)) reason = "no index yet";
   else {
@@ -31,7 +36,7 @@ export async function openIndex(exportPath: string): Promise<OpenIndex> {
       const meta = readMeta(existing);
       const version = Number(meta.get("index_version"));
       if (version !== INDEX_VERSION) reason = `the index was built for stackmap index version ${meta.get("index_version")}, this stackmap uses ${INDEX_VERSION}`;
-      else if (Number(meta.get("export_mtime_ms")) !== stat.mtimeMs || Number(meta.get("export_size")) !== stat.size) reason = "the export changed on disk";
+      else if (!indexMatches(meta, exportPath)) reason = "the export changed on disk";
     } finally {
       existing.close();
     }

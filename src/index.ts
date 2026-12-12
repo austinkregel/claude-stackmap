@@ -8,7 +8,8 @@ import { acrossScope, acrossScopeAsync } from "./adapters/scope.js";
 import type { EdgeKind, ResolutionEdge } from "./adapters/types.js";
 import { existsSync } from "node:fs";
 import { NoteStore, type RootsLookup } from "./notes/store.js";
-import { noteWrite, noteSearch, noteGet, noteSupersede, noteQuery, noteSchemas } from "./notes/tools.js";
+import { openFunctions } from "./notes/functions.js";
+import { functionRepos, noteWrite, noteSearch, noteGet, noteSupersede, noteQuery, noteSchemas } from "./notes/tools.js";
 import { NOTE_SCHEMAS } from "./notes/schemas.js";
 import { booleanArg, countArg, stringArg } from "./args.js";
 import { COMPARATORS } from "./notes/query.js";
@@ -272,7 +273,7 @@ const TOOLS = [
     description:
       "A compiled function from a Ghidra project's export: its signature, plate comment, decompiled pseudocode, callers, callees, data references, and optionally its disassembly with each instruction's comments (pre, eol, post, repeatable, marked by kind). " +
       "`comments_outside_disassembly` counts comments at instructions the returned disassembly doesn't reach, and `other_comments` lists ones at addresses that are no instruction (a jump table). A repeatable comment is shown only at its own address; set related_comments to also get the comments at the data and functions this one references. " +
-      "Every answer names the program and the root it came from. A function whose pseudocode is absent says why (the export records each decompile failure and timeout), and an export whose Ghidra project has been saved since is answered with a stale caveat — never silently. " +
+      "`hash` identifies the function's code without where it is: it survives a relink or a move, and changes with an instruction, register or constant (null when the export has no instructions for it). Every answer names the program and the root it came from. A function whose pseudocode is absent says why (the export records each decompile failure and timeout), and an export whose Ghidra project has been saved since is answered with a stale caveat — never silently. " +
       "stackmap does not run Ghidra: the export is written by ghidra_scripts/StackmapExport.java, run by whoever owns the project.",
     inputSchema: {
       type: "object",
@@ -352,13 +353,27 @@ const TOOLS = [
   {
     name: "note_write",
     description:
-      "Record a durable cross-session conclusion. Stamps the content hash of every file the conclusion is about, so a later search can report whether the code has changed underneath it. Use this instead of leaving a finding only in the current conversation.",
+      "Record a durable cross-session conclusion. Stamps the content hash of every file, and the code hash of every compiled function, the conclusion is about, so a later search can report whether the code has changed underneath it. Use this instead of leaving a finding only in the current conversation.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Short statement of the conclusion." },
         body: { type: "string", description: "The conclusion, the evidence for it, and how it was verified." },
         files: { type: "array", items: { type: "string" }, description: "Files this conclusion is about; each is content-hashed at write time. Relative paths resolve against the roots of the project named by 'repo'." },
+        functions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              program: { type: "string", description: "The program's path in its Ghidra project, as stackmap_get_function names it (/game.exe)." },
+              function: { type: "string", description: "Exact function name, with its namespace, or its entry address (0x401000)." },
+              root: { type: "string", description: "The project root holding the program, as the config writes it. Only needed when several hold it." },
+            },
+            required: ["program", "function"],
+            additionalProperties: false,
+          },
+          description: "Compiled functions this conclusion is about. Each is stamped with a hash of its instructions that ignores where the code is, so only a change to the function itself makes the note stale. 'repo' must name a Ghidra project. Use this rather than stamping an export file, which changes on every export.",
+        },
         tags: { type: "array", items: { type: "string" } },
         repo: { type: "string", description: "Project this applies to (a configured project name)." },
         status: { type: "string", enum: ["current", "superseded", "retracted"], description: "Default current. Use retracted for a recorded wrong turn — it is kept at low weight so it is not repeated." },
@@ -410,7 +425,7 @@ const TOOLS = [
   {
     name: "note_search",
     description:
-      "Search prior cross-session conclusions. Results are ranked by standing (current > superseded > retracted) and demoted when the files a conclusion describes have changed since it was written. Check this BEFORE re-investigating something.",
+      "Search prior cross-session conclusions. Results are ranked by standing (current > superseded > retracted) and demoted when the files or compiled functions a conclusion describes have changed since it was written. Check this BEFORE re-investigating something.",
     inputSchema: {
       type: "object",
       properties: {
@@ -424,7 +439,7 @@ const TOOLS = [
   },
   {
     name: "note_get",
-    description: "Fetch one note by id, with a per-file report of whether its subject files have changed since it was written.",
+    description: "Fetch one note by id, with a report per file and per compiled function of whether it has changed since the note was written. A function can also be moved or renamed with its code unchanged.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
   },
   {
@@ -554,11 +569,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (req.params.name.startsWith("note_")) {
       const store = noteStoreFor(config.notesDir);
       const lookup = (repo: string | null) => rootsFor(config, repo);
-      if (req.params.name === "note_write") return text(noteWrite(store, args, lookup));
-      if (req.params.name === "note_search") return text(noteSearch(store, args, lookup));
-      if (req.params.name === "note_get") return text(noteGet(store, args, lookup));
       if (req.params.name === "note_supersede") return text(noteSupersede(store, args));
-      if (req.params.name === "note_query") return text(noteQuery(store, args, lookup));
+      // Through the registry's adapter, never one of our own: it is the one that gets closed.
+      const functions = await openFunctions(functionRepos(store, req.params.name, args), async (repo) => {
+        const idx = selectIndex(config, repo ?? undefined);
+        return requireCapability(getAdapter(config, idx), "functions", idx.name, req.params.name).snapshot();
+      });
+      if (req.params.name === "note_write") return text(noteWrite(store, args, lookup, functions));
+      if (req.params.name === "note_search") return text(noteSearch(store, args, lookup, functions));
+      if (req.params.name === "note_get") return text(noteGet(store, args, lookup, functions));
+      if (req.params.name === "note_query") return text(noteQuery(store, args, lookup, functions));
     }
 
     const scope = selectScope(config, args.scope);
