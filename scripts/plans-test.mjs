@@ -35,6 +35,9 @@ process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.STACKMAP_CONFIG = join(sandbox, "config.json");
 delete process.env.XDG_CONFIG_HOME;
+// Git settings can also arrive as GIT_* variables, such as one to sign every commit, and they outrank the
+// fixture repo's own config. The temporary HOME has no key to sign with.
+for (const key of Object.keys(process.env)) if (key.startsWith("GIT_")) delete process.env[key];
 
 const S = await import(pathToFileURL(join(scripts, "plan-store.mjs")).href);
 const { PlanError } = S;
