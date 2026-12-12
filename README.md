@@ -313,12 +313,13 @@ To trace how code is reached, pass `callgraph: { direction, depth, max_nodes? }`
   { "name": "run_script", "entry": "0x403000", "computed_calls_unresolved": 2 } ] } }
 ```
 
-- **Size.** Pseudocode and the rest of the record are left out, and the answer is JSON without
-  indentation. `details: true` adds the record back; `disassembly` and `related_comments` need it.
+- **Size.** Pseudocode and the rest of the record are left out. `details: true` adds the record back;
+  `disassembly` and `related_comments` need it.
 - **The cap.** `max_nodes` (default 100) counts every node in one match's tree, repeats included, and the
   deepest are dropped first. `cut: { max_nodes, functions_left_out }` is there when it cut the tree, with
-  the number of functions within `depth` that are nowhere in it. A `name` can match up to `limit`
-  functions (default 5), each with its own tree.
+  the number of functions within `depth` that are nowhere in it. A `name` can match
+  several functions: only the best match's tree comes back unless `limit` asks for more, and `total`
+  counts them all.
 - **What can't be followed is marked.** A node has a marker only where one applies:
 
 | On a node | Meaning |
