@@ -1,6 +1,6 @@
 @echo off
 rem Launch the stackmap MCP server on Windows; the twin of scripts/launch.
-rem .mcp.json names "${CLAUDE_PLUGIN_ROOT}/scripts/launch"; Windows resolves it to this file.
+rem plugin.json names "${CLAUDE_PLUGIN_ROOT}/scripts/launch"; Windows resolves it to this file.
 rem Every failure exits with a message on stderr, never silently.
 setlocal EnableExtensions DisableDelayedExpansion
 set "ENTRY=%~dp0..\dist\index.js"
