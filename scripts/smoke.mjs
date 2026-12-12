@@ -361,6 +361,11 @@ try {
       check("callgraph returns the tree of callers alone, without pseudocode, as compact JSON",
         JSON.stringify(r.body?.results?.[0]?.value?.matches) === JSON.stringify([{ program: "/game.exe", root: ghidraRoot, name: "load_save", entry: "0x401000", callgraph: {
           nodes: 2, tree: { name: "load_save", entry: "0x401000", callers: [{ name: "main_menu", entry: "0x401400" }] } } }]) && !r.text.includes("\n"), r.show);
+      r = await call("stackmap_get_function", { name: "a", scope: ["binary"], callgraph: { direction: "callees", depth: 1 } });
+      const plain = await call("stackmap_get_function", { name: "a", scope: ["binary"] });
+      const [tree, record] = [r, plain].map((x) => x.body?.results?.[0]?.value);
+      check("a name matching several functions gives one tree by default, and total counts the rest", tree?.matches?.length === 1 && tree.total === 2 && record?.matches?.length === 2, `${r.show} / ${plain.show}`);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], callgraph: { direction: "callers", depth: 2 } });
       check("…and its caveats say how many calls could reach it through a pointer", r.body?.results?.[0]?.value?.caveats?.some((c) => /2 call\(s\) in this program go through a pointer/.test(c)), r.show);
       r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], disassembly: 1, details: true, callgraph: { direction: "callers", depth: 1 } });
       fn = r.body?.results?.[0]?.value?.matches?.[0];
