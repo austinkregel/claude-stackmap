@@ -152,6 +152,11 @@ Branch detection tries `symbolic-ref --short HEAD` before `rev-parse --abbrev-re
 prints `HEAD` on an unborn branch). A value only known at runtime fails closed only where a rule
 needs it.
 
+Every program `guard.mjs` runs goes through its `lookup()`, which gives them all one deadline
+(`LOOKUP_DEADLINE_MS`, 10 s) inside the hook's 15 s timeout. Never give a lookup a limit of its own: how
+many one call makes has no maximum. A lookup out of time blocks; it is never read as "no branch".
+guard-test reads both numbers from source.
+
 ### The suppression catalog stays free of literal directives
 
 Patterns in `suppression-rules.mjs` are assembled from fragments with `re(...)`, rule ids avoid
