@@ -387,6 +387,20 @@ that isn't on disk yields `exists: false` with the candidate path.
   apply to plan tools. `plan_resolve_task` is marked `_meta["anthropic/requiresUserInteraction"]`,
   and it is the only tool that may set `not_needed`, `wont_deliver`, or `already_done` (user
   decision: only after the user explicitly says so).
+- For `plan_resolve_task`, `plan-identity.mjs` also finds `user_quote` in the session transcript and
+  stamps that message's uuid as `transcript_uuid`; the server refuses a null one.
+  `scripts/user-quote.mjs` (a library) holds the rules, and guard-test has a case for each.
+  - Only text the user typed counts (user decision): records marked `origin.kind: "human"`, either a
+    `user` record or a `queued_command` attachment (a message sent mid-turn). Shapes captured from
+    Claude Code 2.1.345's VS Code sessions; terminal sessions are unchecked. Never accept a record
+    with no origin: a session started from a suggested prompt, which Claude wrote, has none.
+  - Question-dialog answers are tool results, so they don't count. Neither do pasted text, system
+    reminders, or attached editor selections and terminal output inside a typed message.
+  - The quote must match exactly and not start or end inside a word. When several messages contain it,
+    the most recent is recorded (user decision).
+  - A quote that isn't found, a subagent's call, and a transcript that can't be read in full all block.
+  - smoke runs this hook into the server. A test that hands the server a made-up `transcript_uuid`
+    checks only the server; that is how this tool shipped unable to succeed.
 - Refusals throw `PlanError` naming what is missing. A plan file that can't be read is listed in
   `malformedFiles` and makes `get()` throw; a leftover `.tmp-*` write is reported too.
 - Opening a child plan requires the parent task to resume at; there is no default (user decision).
