@@ -4,7 +4,7 @@
  * commit messages that contain a command.
  *
  *  - Fails closed: anything that prevents evaluation (unreadable payload, invalid config, a command
- *    the shell itself would reject) blocks.
+ *    the shell itself would reject, a lookup that runs out of time) blocks.
  *  - Evaluates the parsed command (shell-tokens.mjs), never its raw text.
  *  - Rules are narrow on purpose: `git merge-base` is not blocked, and neither is `rm -rf`.
  *
@@ -28,6 +28,34 @@ const HOOK = "guard";
 const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"]);
 
 class CannotEvaluate extends Error {}
+
+/**
+ * When every lookup this call makes must be done, in ms since this process started.
+ *
+ * One deadline for all of them, because their number has no fixed maximum: up to two for the branch
+ * of each directory the command commits or pushes in, and one per configured `listCommand`. An
+ * ordinary commit makes up to three. A limit on each could add up to more than the hook's own timeout.
+ *
+ * hooks.json gives this hook 15 s. 10 s go to lookups; 5 s are left for what this clock can't see or
+ * stop: the launcher before it, which finds node and runs it once for its version, and stopping the
+ * lookup and writing the decision after it. On Windows CI a whole guard call without a lookup takes
+ * about 0.15 s, while listing git's commands on a cold machine took more than 3 s.
+ */
+const LOOKUP_DEADLINE_MS = 10_000;
+
+/** Run a lookup and return its output. Out of time is CannotEvaluate; any other failure is execFileSync's own error. */
+function lookup(program, args, cwd) {
+  const outOfTime = () =>
+    new CannotEvaluate(`\`${[program, ...args].join(" ")}\` did not finish in time (the guard's lookups share ${LOOKUP_DEADLINE_MS / 1000} s)`);
+  const left = Math.floor(LOOKUP_DEADLINE_MS - performance.now());
+  if (left < 1) throw outOfTime(); // execFileSync takes a timeout of 0 as no limit
+  try {
+    // SIGKILL, because execFileSync waits for the program to exit and SIGTERM can be ignored.
+    return execFileSync(program, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: left, killSignal: "SIGKILL" });
+  } catch (err) {
+    throw err.code === "ETIMEDOUT" ? outOfTime() : err;
+  }
+}
 
 /**
  * `git [global options] <subcommand> [args]` → { sub, args, dirs } or null when not git.
@@ -60,9 +88,10 @@ function currentBranch(cwd) {
   ];
   for (const args of attempts) {
     try {
-      const out = execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).trim();
+      const out = lookup("git", args, cwd).trim();
       if (out && out !== "HEAD") return out; // "HEAD" means detached, not a branch name
-    } catch {
+    } catch (err) {
+      if (err instanceof CannotEvaluate) throw err; // out of time: the branch is unknown, not absent
       // not a repo, or this form failed; try the next form
     }
   }
@@ -173,8 +202,9 @@ function subcommandsFor(entry) {
   const [program, ...rest] = entry.listCommand;
   let out;
   try {
-    out = execFileSync(program, rest, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 3000 });
+    out = lookup(program, rest);
   } catch (err) {
+    if (err instanceof CannotEvaluate) throw err;
     throw new CannotEvaluate(`could not list ${entry.name} subcommands with \`${entry.listCommand.join(" ")}\` (${err.code ?? err.message})`);
   }
   const set = new Set(out.split("\n").map((s) => s.trim()).filter(Boolean));
