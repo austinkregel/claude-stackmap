@@ -218,10 +218,12 @@ console.log("\n-- ghidra export format --");
 console.log("\n-- manifest, agents, skills --");
 const plugin = JSON.parse(read(".claude-plugin/plugin.json"));
 check("plugin.json has no agents key (agents/ is auto-discovered)", !("agents" in plugin));
-check("plugin.json points at .mcp.json", plugin.mcpServers === "./.mcp.json" && existsSync(join(root, ".mcp.json")));
-const mcp = JSON.parse(read(".mcp.json"));
-check(".mcp.json starts the server through the extensionless launcher, with no shell syntax",
-  mcp.mcpServers?.stackmap?.command === "${CLAUDE_PLUGIN_ROOT}/scripts/launch" && mcp.mcpServers.stackmap.args === undefined, JSON.stringify(mcp));
+const server = plugin.mcpServers?.stackmap;
+check("plugin.json starts the server through the extensionless launcher, with no shell syntax",
+  server?.command === "${CLAUDE_PLUGIN_ROOT}/scripts/launch" && server.args === undefined, JSON.stringify(plugin.mcpServers));
+// Claude Code also reads a .mcp.json as the config of whatever folder it is in, without the plugin's
+// path, so a session opened in this repo would start a second server that can't run.
+check("there is no .mcp.json, which a session opened in this repo would load as a second server", !existsSync(join(root, ".mcp.json")));
 
 const agentFiles = readdirSync(join(root, "agents")).filter((f) => f.endsWith(".md"));
 const auditorFile = agentFiles.find((f) => `${plugin.name}:${frontmatter(read(`agents/${f}`)).name}` === AUDITOR_AGENT);
