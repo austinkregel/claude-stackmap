@@ -367,10 +367,10 @@ class GhidraAdapter implements IndexedAdapter {
       } else throw new Error("stackmap_get_function needs 'name' or 'address'.");
       total += rows.length;
       const places = new Places(db);
+      if (query.callgraph?.direction === "callers" && rows.length) caveats.push(...unresolvedCallsCaveat(db, e.program));
       for (const row of rows.slice(0, Math.max(0, query.limit - matches.length)) as Record<string, unknown>[]) {
         const entry = row.entry as string;
         const callgraph = query.callgraph && callGraph(db, { entry, name: row.name as string }, query.callgraph);
-        if (query.callgraph?.direction === "callers") caveats.push(...unresolvedCallsCaveat(db, e.program));
         // The caller lists and pseudocode in a whole record can be far larger than the tree.
         if (callgraph && !query.details) {
           matches.push({ program: e.program, root: e.root.configured, name: row.name as string, entry, callgraph });
