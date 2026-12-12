@@ -317,7 +317,8 @@ To trace how code is reached, pass `callgraph: { direction, depth, max_nodes? }`
   indentation. `details: true` adds the record back; `disassembly` and `related_comments` need it.
 - **The cap.** `max_nodes` (default 100) counts every node in one match's tree, repeats included, and the
   deepest are dropped first. `cut: { max_nodes, functions_left_out }` is there when it cut the tree, with
-  the number of functions within `depth` that are nowhere in it.
+  the number of functions within `depth` that are nowhere in it. A `name` can match up to `limit`
+  functions (default 5), each with its own tree.
 - **What can't be followed is marked.** A node has a marker only where one applies:
 
 | On a node | Meaning |
@@ -330,7 +331,7 @@ To trace how code is reached, pass `callgraph: { direction, depth, max_nodes? }`
 | `computed_calls_unresolved` | `callees`: calls through a pointer whose target isn't known |
 | `jumps_to_functions` | `callees`: other functions it jumps to, which may be tail calls, and aren't followed |
 | `calls_outside_functions` | `callers`: calls from code that is in no function |
-| `other_references` | `callers`: jumps and pointers to it from places that aren't its callers |
+| `other_references` | `callers`: jumps and pointers to it from places that aren't its callers, as far as the export's reference list goes; the tree itself doesn't use that list |
 
 A `callers` answer also has a caveat with the number of unresolved pointer calls in the program, since any
 of them could be a caller the tree can't show. A jump through a pointer whose target isn't known, which a
