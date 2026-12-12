@@ -59,7 +59,7 @@ Start a new session or run `/reload-plugins`. A server that failed to start is l
 **Errors** tab of `/plugin`. After each `npm run build`, run `/reload-plugins` to pick up the new
 `dist/`.
 
-`.mcp.json` starts the server through `scripts/launch`, which finds a working `node` binary and
+`.claude-plugin/plugin.json` starts the server through `scripts/launch`, which finds a working `node` binary and
 prints an error on stderr if none works.
 
 ### Launchers and Windows
@@ -73,7 +73,7 @@ Every entry point is an extensionless POSIX sh launcher with a Windows `.cmd` tw
 | `scripts/hook-open` | `scripts/hook-open.cmd` | informational hooks (fail open) |
 | `bin/sm` | `bin/sm.cmd` | the `sm` CLI |
 
-- **How they're called.** `.mcp.json` and `hooks.json` name the extensionless path. Hooks use exec form
+- **How they're called.** `plugin.json` and `hooks.json` name the extensionless path. Hooks use exec form
   (`"command"` plus `"args"`), so no shell is involved. On Windows the path resolves to the `.cmd` twin.
 - **Finding node.** The sh launchers look on PATH, then in asdf, nvm, and mise installs, Homebrew, and
   shims. The `.cmd` launchers look on PATH, then in `%ProgramFiles%\nodejs\node.exe`. Each candidate is
