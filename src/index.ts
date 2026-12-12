@@ -156,7 +156,7 @@ const PLAN_TOOLS = [
     name: "plan_resolve_task",
     description:
       "Mark tasks not_needed, wont_deliver, or already_done. Only after discussing it with the user and the user explicitly saying so: " +
-      "'user_quote' must be the user's own words from this session, copied exactly, and the user is asked to approve every call. Never call this on your own initiative.",
+      "'user_quote' must be words the user typed in chat this session, copied exactly, and is checked against the transcript: pasted text and question-dialog answers don't count. The user is also asked to approve every call. Never call this on your own initiative.",
     inputSchema: {
       type: "object",
       properties: {
@@ -165,7 +165,7 @@ const PLAN_TOOLS = [
         tasks: { type: "array", items: { type: "string" }, minItems: 1, description: "Task ids; all get the same state and reason." },
         state: { type: "string", enum: ["not_needed", "wont_deliver", "already_done"] },
         reason: { type: "string", description: "Why, in a sentence." },
-        user_quote: { type: "string", description: "The user's words authorizing this, copied exactly from their message." },
+        user_quote: { type: "string", description: "The user's words authorizing this, copied exactly from a message they typed." },
       },
       required: ["id", "tasks", "state", "reason", "user_quote"],
       additionalProperties: false,

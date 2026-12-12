@@ -1,6 +1,7 @@
 /**
  * Reads a subagent transcript (the JSONL at a SubagentStop payload's `agent_transcript_path`) and
- * returns the Bash calls it recorded, with their results.
+ * returns the Bash calls it recorded, with their results. `readTranscript` reads any transcript's
+ * records; user-quote.mjs uses it on the main session's.
  *
  * Record shapes (captured from a real auditor stop, Claude Code 2.1.231):
  *   - assistant records carry `message.content[]` blocks `{type: "tool_use", id, name, input}`;
@@ -8,7 +9,8 @@
  *   - output too large to keep inline is replaced by a `<persisted-output>` preview whose
  *     "Full output saved to: <path>" line names a file in the session's `tool-results/` directory.
  *
- * Not a hook: it never reads a payload and is imported by audit-check.mjs. Dependency-free.
+ * Not a hook: it never reads a payload and is imported by audit-check.mjs and user-quote.mjs.
+ * Dependency-free.
  * Anything it cannot read the way it expects throws TranscriptError, never a partial answer.
  */
 import { readFileSync } from "node:fs";
@@ -39,12 +41,37 @@ export async function checkTranscript(transcriptPath, check, { retryMs = LAG_RET
   }
 }
 
+/**
+ * Every record in a transcript, in order, each with its line number. `tailIncomplete` is true when the
+ * file's last line has no newline yet (a write in progress); that line is left out, not misread.
+ */
+export function readTranscript(transcriptPath) {
+  let raw;
+  try {
+    raw = readFileSync(transcriptPath, "utf8");
+  } catch (err) {
+    throw new TranscriptError(`cannot read the transcript ${transcriptPath}: ${err.message}`);
+  }
+  const lines = raw.split("\n");
+  lines.pop();
+  const records = [];
+  for (const [index, line] of lines.entries()) {
+    if (line.trim() === "") continue;
+    try {
+      records.push({ record: JSON.parse(line), line: index + 1 });
+    } catch (err) {
+      throw new TranscriptError(`line ${index + 1} of ${transcriptPath} is not valid JSON: ${err.message}`);
+    }
+  }
+  return { records, tailIncomplete: raw.length > 0 && !raw.endsWith("\n") };
+}
+
 const PERSISTED = /^<persisted-output>\n[^\n]*Full output saved to: ([^\n]+)\n/;
 
 /**
  * The Bash calls in a transcript, in order: `{ id, command, result }`, where `result` is
  * `{ output, isError, persistedFrom }` or null when no result has been recorded yet.
- * `tailIncomplete` is true when the file's last line has no newline yet (a write in progress).
+ * `tailIncomplete` is readTranscript's.
  */
 export async function readBashCalls(transcriptPath) {
   if (typeof transcriptPath !== "string" || transcriptPath === "") {
@@ -62,35 +89,18 @@ export async function readBashCalls(transcriptPath) {
   }
   const toolResults = join(dirname(dirname(transcriptPath)), "tool-results");
 
-  let raw;
-  try {
-    raw = readFileSync(transcriptPath, "utf8");
-  } catch (err) {
-    throw new TranscriptError(`cannot read the agent transcript ${transcriptPath}: ${err.message}`);
-  }
-  const tailIncomplete = raw.length > 0 && !raw.endsWith("\n");
-  const lines = raw.split("\n");
-  // A last line without its newline is still being written: leave it out rather than misread it.
-  lines.pop();
-
+  const { records, tailIncomplete } = readTranscript(transcriptPath);
   const calls = [];
   const byId = new Map();
   const resultIds = new Set();
-  for (const [index, line] of lines.entries()) {
-    if (line.trim() === "") continue;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch (err) {
-      throw new TranscriptError(`line ${index + 1} of ${transcriptPath} is not valid JSON: ${err.message}`);
-    }
+  for (const { record, line } of records) {
     const content = record?.message?.content;
     if (!Array.isArray(content)) continue;
     for (const block of content) {
       if (block?.type === "tool_use" && block.name === "Bash") {
         if (byId.has(block.id)) throw new TranscriptError(`tool_use id ${block.id} appears twice in ${transcriptPath}`);
         if (typeof block.input?.command !== "string") {
-          throw new TranscriptError(`Bash tool_use ${block.id} has no string input.command (line ${index + 1})`);
+          throw new TranscriptError(`Bash tool_use ${block.id} has no string input.command (line ${line})`);
         }
         const call = { id: block.id, command: block.input.command, result: null };
         byId.set(block.id, call);
@@ -100,7 +110,7 @@ export async function readBashCalls(transcriptPath) {
           throw new TranscriptError(`tool_result for ${block.tool_use_id} appears twice in ${transcriptPath}`);
         }
         resultIds.add(block.tool_use_id);
-        byId.get(block.tool_use_id).result = bashResult(block, toolResults, index + 1);
+        byId.get(block.tool_use_id).result = bashResult(block, toolResults, line);
       }
     }
   }
