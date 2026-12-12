@@ -35,6 +35,9 @@ const write = (base, rel, text) => {
   writeFileSync(p, text);
 };
 
+/** Tools whose JSON answer came back indented, which costs context and tells the model nothing. */
+const indented = new Set();
+
 async function connect(env) {
   // USERPROFILE too: os.homedir() reads it on Windows, so the no-config server never sees the real home.
   const base = { ...process.env, HOME: home, USERPROFILE: home };
@@ -51,6 +54,7 @@ async function connect(env) {
     } catch {
       // error results are plain text
     }
+    if (body !== null && text !== JSON.stringify(body)) indented.add(name);
     return { isError: Boolean(r.isError), text, body, show: text.slice(0, 300) };
   };
   return { client, call };
@@ -664,6 +668,9 @@ try {
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }
+
+console.log("\n-- answer size --");
+check("every tool's JSON answer is compact, with no indentation to pay for", indented.size === 0, [...indented].join(", "));
 
 console.log(failed === 0 ? "\nall smoke checks passed" : `\n${failed} smoke check(s) failed`);
 process.exitCode = failed === 0 ? 0 : 1;
