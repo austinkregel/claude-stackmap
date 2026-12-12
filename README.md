@@ -536,6 +536,11 @@ makes the parent active again there.
 - **Tasks** are `todo`, `doing`, or final: `done` (needs `evidence`), or `not_needed`,
   `wont_deliver`, `already_done` (only through `plan_resolve_task`, which Claude Code asks you to
   approve on every call).
+- **Your say-so.** `plan_resolve_task` needs a quote of you saying it, and the `plan-identity` hook
+  looks that quote up in the messages you typed in this session, the ones sent while Claude was
+  working included. Pasted text, answers picked in a question dialog, tool output, and anything
+  Claude or another agent wrote don't count, and the call is blocked. The plan records the quote and
+  the message it came from: the most recent one, when several contain it.
 - **Closing** is refused while a task isn't final, a child plan is open, or the deliverable is
   missing: `in-place` needs nothing, `document` needs a readable file, `branch` needs the branch with
   commits beyond its base.
@@ -547,7 +552,7 @@ makes the parent active again there.
 | `plan_select` | make a plan active, pausing the current one; `take_over` moves another session's plan here |
 | `plan_list` | plans filtered by `status`, `project`, `owner` (`"me"`), `under` |
 | `plan_add_task`, `plan_update_task` | add tasks; change text or move between `todo`, `doing`, `done` |
-| `plan_resolve_task` | set `not_needed`, `wont_deliver`, or `already_done` with your quoted words |
+| `plan_resolve_task` | set `not_needed`, `wont_deliver`, or `already_done` with your words, quoted from a message you typed |
 | `plan_close` | close a plan and resume its parent |
 
 Creating or editing a plan answers with ids and progress only (how many tasks are final, which are
