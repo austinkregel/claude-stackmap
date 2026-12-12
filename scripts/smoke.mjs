@@ -155,10 +155,15 @@ const ghidraRoot = join(sandbox, "bin-project");
       calling_convention: "__cdecl", noreturn: false, thunk_of: null, source: "IMPORTED",
       refs_to: [["0x401500", "0x401400", "UNCONDITIONAL_CALL", true]], callees: [], computed_calls_unresolved: 2,
       decompile: "ok", pseudocode: "int load_save(char *path)\n{\n  return 0;\n}\n",
+    }, {
+      name: "main_menu", entry: "0x401400", size: 512, body: [["0x401400", "0x4015ff"]], signature: "void main_menu(void)",
+      calling_convention: "__cdecl", noreturn: false, thunk_of: null, source: "IMPORTED",
+      refs_to: [], callees: ["0x401000"], computed_calls_unresolved: 0,
+      decompile: "ok", pseudocode: "void main_menu(void)\n{\n  load_save(0);\n}\n",
     }],
     counts: {
       data_labels: 2, labels_on_instructions: 0, labels_not_in_memory: 0, defined_data_without_label: 0, comments: 3, comment_addresses_not_exported: 0,
-      functions: 1, function_bytes: 16, decompiled: 1, decompile_failed: 0, decompile_timeout: 0,
+      functions: 2, function_bytes: 528, decompiled: 2, decompile_failed: 0, decompile_timeout: 0,
     },
     export_seconds: 0.2,
   }));
@@ -351,6 +356,26 @@ try {
       check("passing both name and address is an error", r.isError && /pass exactly one of 'name' or 'address'/.test(r.text), r.show);
       r = await call("stackmap_get_function", { scope: ["binary"] });
       check("passing neither is an error too", r.isError && /pass exactly one of 'name' or 'address'/.test(r.text), r.show);
+
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], callgraph: { direction: "callers", depth: 2 } });
+      check("callgraph returns the tree of callers alone, without pseudocode, as compact JSON",
+        JSON.stringify(r.body?.results?.[0]?.value?.matches) === JSON.stringify([{ program: "/game.exe", root: ghidraRoot, name: "load_save", entry: "0x401000", callgraph: {
+          nodes: 2, tree: { name: "load_save", entry: "0x401000", callers: [{ name: "main_menu", entry: "0x401400" }] } } }]) && !r.text.includes("\n"), r.show);
+      r = await call("stackmap_get_function", { name: "a", scope: ["binary"], callgraph: { direction: "callees", depth: 1 } });
+      const plain = await call("stackmap_get_function", { name: "a", scope: ["binary"] });
+      const [tree, record] = [r, plain].map((x) => x.body?.results?.[0]?.value);
+      check("a name matching several functions gives one tree by default, and total counts the rest", tree?.matches?.length === 1 && tree.total === 2 && record?.matches?.length === 2, `${r.show} / ${plain.show}`);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], callgraph: { direction: "callers", depth: 2 } });
+      check("…and its caveats say how many calls could reach it through a pointer", r.body?.results?.[0]?.value?.caveats?.some((c) => /2 call\(s\) in this program go through a pointer/.test(c)), r.show);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], disassembly: 1, details: true, callgraph: { direction: "callers", depth: 1 } });
+      fn = r.body?.results?.[0]?.value?.matches?.[0];
+      check("details brings the pseudocode and disassembly back beside the tree", fn?.pseudocode?.includes("return 0;") && fn?.disassembly?.length === 1 && fn?.callgraph?.nodes === 2, r.show);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], disassembly: 1, callgraph: { direction: "callers", depth: 1 } });
+      check("disassembly with callgraph but no details is an error, not left out", r.isError && /'disassembly' can't be returned with 'callgraph' alone.*pass details: true/.test(r.text), r.show);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], details: false });
+      check("details without callgraph is an error", r.isError && /'details' goes with 'callgraph'/.test(r.text), r.show);
+      r = await call("stackmap_get_function", { name: "load_save", scope: ["binary"], callgraph: { direction: "callers", depth: 0 } });
+      check("a callgraph depth below 1 is an error showing the value", r.isError && /'callgraph\.depth' must be a whole number of at least 1, got 0\./.test(r.text), r.show);
 
       r = await call("stackmap_get_type", { name: "SaveHeader", scope: ["binary"] });
       const type = r.body?.results?.[0]?.value?.matches?.[0];

@@ -5,6 +5,7 @@ import type { IndexConfig } from "../../config.js";
 import type {
   AdapterFactory,
   AdapterStats,
+  CallGraphMatch,
   CompiledComment,
   CompiledData,
   CompiledFunction,
@@ -14,6 +15,7 @@ import type {
   Detection,
   FunctionIdentity,
   FunctionLookup,
+  FunctionQuery,
   FunctionSnapshot,
   IndexedAdapter,
   IndexRoot,
@@ -26,6 +28,7 @@ import type {
   XrefSearch,
 } from "../types.js";
 import { keyOf } from "./address.js";
+import { callGraph, unresolvedCallsCaveat } from "./callgraph.js";
 import { exportFreshness, indexMatches, openIndex, type OpenIndex } from "./index-open.js";
 import type { Freshness } from "./project.js";
 
@@ -345,10 +348,10 @@ class GhidraAdapter implements IndexedAdapter {
     return { roots: this.roots, programs: exports.map((e) => new OpenProgram(e)), warnings: this.loadWarnings };
   }
 
-  private async getFunction(query: { name?: string; address?: string; limit: number; context: number; relatedComments: boolean }): Promise<{ matches: CompiledFunction[]; total: number; caveats: string[] }> {
+  private async getFunction(query: FunctionQuery): Promise<{ matches: Array<CompiledFunction | CallGraphMatch>; total: number; caveats: string[] }> {
     const exports = await this.exports();
     const caveats = [...this.loadWarnings];
-    const matches: CompiledFunction[] = [];
+    const matches: Array<CompiledFunction | CallGraphMatch> = [];
     let total = 0;
     for (const e of exports) {
       caveats.push(...this.caveatsFor(e), ...this.commentCaveats(e));
@@ -364,8 +367,15 @@ class GhidraAdapter implements IndexedAdapter {
       } else throw new Error("stackmap_get_function needs 'name' or 'address'.");
       total += rows.length;
       const places = new Places(db);
+      if (query.callgraph?.direction === "callers" && rows.length) caveats.push(...unresolvedCallsCaveat(db, e.program));
       for (const row of rows.slice(0, Math.max(0, query.limit - matches.length)) as Record<string, unknown>[]) {
         const entry = row.entry as string;
+        const callgraph = query.callgraph && callGraph(db, { entry, name: row.name as string }, query.callgraph);
+        // The caller lists and pseudocode in a whole record can be far larger than the tree.
+        if (callgraph && !query.details) {
+          matches.push({ program: e.program, root: e.root.configured, name: row.name as string, entry, callgraph });
+          continue;
+        }
         const entryKey = row.entry_key as string;
         const name = (e: string) => (db.prepare("SELECT name FROM functions WHERE entry = ?").get(e) as { name?: string } | undefined)?.name ?? null;
         const ranges = db.prepare("SELECT lo_key, hi_key FROM function_bodies WHERE entry = ?").all(entry) as Array<{ lo_key: string; hi_key: string }>;
@@ -421,6 +431,7 @@ class GhidraAdapter implements IndexedAdapter {
           comments_outside_disassembly: bodyComments.length - other.length - shown,
         };
         if (other.length) match.other_comments = other.map(({ address, kind, text }) => ({ address, kind, text }));
+        if (callgraph) match.callgraph = callgraph;
         if (query.relatedComments) {
           // What the function references: its instructions' reference targets and its callees.
           const targets = db.prepare(

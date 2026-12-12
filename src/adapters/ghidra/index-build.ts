@@ -1,6 +1,6 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { existsSync, renameSync, rmSync, statSync } from "node:fs";
-import { COMMENT_KINDS, COUNT_KEYS, FORMAT_VERSION, ROW_SECTIONS, VALUE_KEYS, type RowSection } from "./format.js";
+import { CALL_REF_TYPES, COMMENT_KINDS, COUNT_KEYS, FORMAT_VERSION, ROW_SECTIONS, VALUE_KEYS, sqlNames, type RowSection } from "./format.js";
 import { readExport } from "./stream.js";
 import { addressKey, keyOf, parseAddress } from "./address.js";
 import { hashInstructions, maskNumbers, type OperandNumber } from "./normalize.js";
@@ -14,7 +14,7 @@ import { hashInstructions, maskNumbers, type OperandNumber } from "./normalize.j
  * Bump INDEX_VERSION whenever the tables change, so an index built by an older stackmap is rebuilt
  * instead of queried with the wrong shape.
  */
-export const INDEX_VERSION = 4;
+export const INDEX_VERSION = 5;
 
 const SCHEMA = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -26,6 +26,7 @@ CREATE TABLE functions (
 CREATE TABLE function_bodies (entry TEXT NOT NULL, lo TEXT NOT NULL, hi TEXT NOT NULL, lo_key TEXT NOT NULL, hi_key TEXT NOT NULL);
 CREATE TABLE function_refs (entry TEXT NOT NULL, from_addr TEXT NOT NULL, from_fn TEXT, ref_type TEXT NOT NULL, is_call INTEGER NOT NULL);
 CREATE TABLE function_callees (entry TEXT NOT NULL, callee TEXT NOT NULL);
+CREATE TABLE call_edges (caller TEXT NOT NULL, callee TEXT NOT NULL, PRIMARY KEY (caller, callee)) WITHOUT ROWID;
 CREATE TABLE instructions (addr TEXT PRIMARY KEY, addr_key TEXT NOT NULL, fn TEXT, text TEXT NOT NULL);
 CREATE TABLE instruction_scalars (addr TEXT NOT NULL, scalar TEXT NOT NULL);
 CREATE TABLE instruction_refs (addr TEXT NOT NULL, to_addr TEXT NOT NULL, ref_type TEXT NOT NULL);
@@ -62,6 +63,19 @@ CREATE TABLE memory_blocks (
  */
 const MASKED = "CREATE TEMP TABLE masked_instructions (fn TEXT NOT NULL, addr_key TEXT NOT NULL, addr TEXT NOT NULL, text TEXT NOT NULL)";
 
+/**
+ * Who calls whom, for walking a call graph either way. `function_callees` alone would lose calls: Ghidra
+ * leaves out a call to an address where no function starts, and a thunk usually jumps to its target. So
+ * an edge is any of: a listed callee, a thunk and what it stands for, and an instruction's call reference.
+ */
+const CALL_EDGES = `
+INSERT INTO call_edges
+  SELECT entry, callee FROM function_callees
+  UNION SELECT entry, thunk_of FROM functions WHERE thunk_of IS NOT NULL
+  UNION SELECT i.fn, r.to_addr FROM instruction_refs r CROSS JOIN instructions i ON i.addr = r.addr
+    WHERE i.fn IS NOT NULL AND r.ref_type IN (${sqlNames(CALL_REF_TYPES)});
+`;
+
 const INDEXES = `
 CREATE INDEX functions_name ON functions (name);
 CREATE INDEX functions_key ON functions (entry_key);
@@ -71,6 +85,7 @@ CREATE INDEX function_bodies_range ON function_bodies (lo_key, hi_key);
 CREATE INDEX function_refs_entry ON function_refs (entry);
 CREATE INDEX function_refs_from ON function_refs (from_addr);
 CREATE INDEX function_callees_entry ON function_callees (entry);
+CREATE INDEX call_edges_callee ON call_edges (callee);
 CREATE INDEX instructions_fn ON instructions (fn, addr_key);
 CREATE INDEX instructions_key ON instructions (addr_key);
 CREATE INDEX instruction_scalars_scalar ON instruction_scalars (scalar);
@@ -198,6 +213,7 @@ export async function buildIndex(exportPath: string, indexPath: string): Promise
       },
     });
     hashFunctions(db, exportPath);
+    db.exec(CALL_EDGES);
     db.exec("COMMIT");
     db.exec(INDEXES);
 

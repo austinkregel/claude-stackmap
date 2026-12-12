@@ -39,5 +39,36 @@ export const COUNT_KEYS = [
 /** The comment kinds Ghidra has, as the export names them. */
 export const COMMENT_KINDS = ["plate", "pre", "eol", "post", "repeatable"] as const;
 
+/**
+ * The reference types Ghidra counts as calls (`RefType.isCall()`) and as jumps (`isJump()`), by the name
+ * an export gives them. Listed rather than matched on "CALL": CALLOTHER_OVERRIDE_JUMP is a jump.
+ */
+export const CALL_REF_TYPES = [
+  "UNCONDITIONAL_CALL",
+  "CONDITIONAL_CALL",
+  "COMPUTED_CALL",
+  "CONDITIONAL_COMPUTED_CALL",
+  "CALL_TERMINATOR",
+  "COMPUTED_CALL_TERMINATOR",
+  "CONDITIONAL_CALL_TERMINATOR",
+  "CALL_OVERRIDE_UNCONDITIONAL",
+  "CALLOTHER_OVERRIDE_CALL",
+] as const;
+export const JUMP_REF_TYPES = [
+  "UNCONDITIONAL_JUMP",
+  "CONDITIONAL_JUMP",
+  "COMPUTED_JUMP",
+  "CONDITIONAL_COMPUTED_JUMP",
+  "JUMP_TERMINATOR",
+  "JUMP_OVERRIDE_UNCONDITIONAL",
+  "CALLOTHER_OVERRIDE_JUMP",
+] as const;
+
+/** Names from the lists above as the inside of a SQL `IN (…)`. */
+export const sqlNames = (names: readonly string[]) => names.map((n) => `'${n}'`).join(", ");
+
+/** The address space Ghidra keeps imported functions in; they are in no section of their own. */
+export const EXTERNAL_SPACE = "EXTERNAL";
+
 export type RowSection = (typeof ROW_SECTIONS)[number];
 export type CommentKind = (typeof COMMENT_KINDS)[number];

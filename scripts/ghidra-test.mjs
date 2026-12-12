@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Ghidra adapter suite: the export reader, the SQLite index built from it, each function's normalized
- * hash, note stamps on functions and their drift, and the staleness check against a Ghidra project. Every fixture is written here as JSON and a directory layout — no Ghidra,
+ * hash, call graphs, note stamps on functions and their drift, and the staleness check against a Ghidra project. Every fixture is written here as JSON and a directory layout — no Ghidra,
  * and no real project. Needs `npm run build`.
  */
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -711,6 +711,112 @@ try {
     closed = await rejects(() => second.functions.getFunction(lookup), /index "bin-registry" was closed/);
     check("a config change closes the adapter it replaces", third !== second && closed.ok, closed.detail);
     clearAdapterCache();
+
+    console.log("\n-- call graphs --");
+    {
+      const { callGraphArg } = await import(pathToFileURL(join(root, "dist/args.js")).href);
+      const called = (name, base, overrides = {}) => ({ ...fnRow(name, base, "USER_DEFINED", 2), ...overrides });
+      // main calls a and b, and 0x40f000, where no function starts: Ghidra leaves that one out of callees.
+      // a and b both reach leaf; b also calls itself and main. stub is a thunk for an import. leaf jumps
+      // to tail, which nothing calls but code outside every function and a pointer in data.
+      const graph = ghidraRoot("calls", { "calls.exe": {
+        functions: [
+          // main's refs_to leaves out b, as a reference list cut short would.
+          called("main", 0x401000, { callees: ["0x403000", "0x402000"], computed_calls_unresolved: 2 }),
+          called("a", 0x402000, { callees: ["0x405000", "0x404000"], refs_to: [["0x401000", "0x401000", "UNCONDITIONAL_CALL", true]] }),
+          called("b", 0x403000, { callees: ["0x404000", "0x401000", "0x403000"], refs_to: [["0x401001", "0x401000", "UNCONDITIONAL_CALL", true]] }),
+          called("leaf", 0x404000, { refs_to: [["0x402000", "0x402000", "UNCONDITIONAL_CALL", true], ["0x403000", "0x403000", "UNCONDITIONAL_CALL", true], ["0x402001", "0x402000", "DATA", false]] }),
+          called("stub", 0x405000, { thunk_of: "EXTERNAL::0x7", decompile: "not_applicable", pseudocode: null, refs_to: [["0x402001", "0x402000", "UNCONDITIONAL_CALL", true]] }),
+          called("tail", 0x406000, { refs_to: [["0x404001", "0x404000", "UNCONDITIONAL_JUMP", false], ["0x409000", null, "UNCONDITIONAL_CALL", true], ["0x500000", null, "DATA", false]] }),
+        ],
+        instructions: [
+          insn("0x401000", "0x401000", "CALL a", { refs: [["0x402000", "UNCONDITIONAL_CALL", 0]] }),
+          insn("0x401001", "0x401000", "CALL nowhere", { refs: [["0x40f000", "UNCONDITIONAL_CALL", 0]] }),
+          insn("0x404000", "0x404000", "JNZ leaf", { refs: [["0x404000", "CONDITIONAL_JUMP", 0]] }),
+          insn("0x404001", "0x404000", "JMP tail", { refs: [["0x406000", "UNCONDITIONAL_JUMP", 0]] }),
+          insn("0x405000", "0x405000", "JMP import", { refs: [["EXTERNAL::0x7", "COMPUTED_JUMP", 0]] }),
+          insn("0x409000", null, "CALL tail", { refs: [["0x406000", "UNCONDITIONAL_CALL", 0]] }),
+        ],
+      } });
+      const adapter = ghidraFactory.create({ ...cfg, name: "calls", root: graph.location }, [{ kind: "root", configured: graph.location, path: graph.location, include: null, exclude: null }]);
+      try {
+        const ask = (query) => adapter.functions.getFunction({ limit: 5, context: 0, relatedComments: false, ...query });
+        const walk = async (name, direction, depth, maxNodes = 100) => (await ask({ name, callgraph: { direction, depth, maxNodes } })).matches[0].callgraph;
+        /** A tree on one line: each node's name (or address) and markers, then what is under it. */
+        const line = ({ name, entry, callees, callers, ...markers }) => {
+          const marked = Object.entries(markers).map(([k, v]) => (v === true ? k : `${k}=${v}`)).join(" ");
+          return `${name ?? entry}${marked && `[${marked}]`}${callees ?? callers ? `(${(callees ?? callers).map(line).join(", ")})` : ""}`;
+        };
+
+        const one = await ask({ name: "main", callgraph: { direction: "callees", depth: 1, maxNodes: 100 } });
+        check("a call graph answer is the function's identity and its tree, with no pseudocode or caller lists",
+          JSON.stringify(one.matches) === JSON.stringify([{
+            program: "/calls.exe", root: graph.location, name: "main", entry: "0x401000",
+            callgraph: { nodes: 4, tree: { name: "main", entry: "0x401000", computed_calls_unresolved: 2, callees: [
+              { name: "a", entry: "0x402000", not_shown: 2 }, { name: "b", entry: "0x403000", not_shown: 3 }, { name: null, entry: "0x40f000", no_function: true },
+            ] } },
+          }]), JSON.stringify(one.matches));
+
+        const callees = await walk("main", "callees", 5);
+        const expected = "main[computed_calls_unresolved=2](a(leaf[jumps_to_functions=1], stub[thunk](EXTERNAL::0x7[external])), b(main[seen], b[seen], leaf[seen]), 0x40f000[no_function])";
+        check("callees are followed to the depth asked for; recursion and a function reached twice are marked seen and not expanded", line(callees.tree) === expected && callees.nodes === 10 && !("cut" in callees), `${line(callees.tree)} ${JSON.stringify({ ...callees, tree: undefined })}`);
+        const two = await walk("main", "callees", 2);
+        check("a function at the depth limit says how many callees are not shown, so it doesn't read as having none",
+          line(two.tree) === "main[computed_calls_unresolved=2](a(leaf[jumps_to_functions=1], stub[thunk not_shown=1]), b(main[seen], b[seen], leaf[seen]), 0x40f000[no_function])" && !("cut" in two), line(two.tree));
+
+        const callers = await walk("leaf", "callers", 5);
+        check("callers come from the callees read backwards, so one the reference list lacks (b calling main) is there",
+          line(callers.tree) === "leaf(a(main(b[seen])), b(main[seen], b[seen]))" && callers.nodes === 7, line(callers.tree));
+        const imported = await walk("stub", "callers", 1);
+        check("a thunk is marked as one at the root too", line(imported.tree) === "stub[thunk](a[not_shown=1])", line(imported.tree));
+        const tail = await ask({ name: "tail", callgraph: { direction: "callers", depth: 3, maxNodes: 100 } });
+        check("a function with no callers to list still says what else refers to it: a call outside every function, a jump, and a pointer",
+          line(tail.matches[0].callgraph.tree) === "tail[calls_outside_functions=1 other_references=2]", line(tail.matches[0].callgraph.tree));
+        check("a callers answer says how many calls in the program go through an unknown pointer",
+          tail.caveats.some((c) => /^\/calls\.exe: 2 call\(s\) in this program go through a pointer/.test(c)) && !one.caveats.some((c) => /through a pointer/.test(c)), JSON.stringify(tail.caveats));
+
+        // Beyond the first four nodes are leaf, stub and the import, and b's three repeats, which aren't left out.
+        const capped = await walk("main", "callees", 5, 4);
+        check("max_nodes drops the deepest functions first and says how many were left out",
+          line(capped.tree) === "main[computed_calls_unresolved=2](a[not_shown=2], b[not_shown=3], 0x40f000[no_function])" && JSON.stringify(capped.cut) === '{"max_nodes":4,"functions_left_out":3}' && capped.nodes === 4,
+          `${line(capped.tree)} ${JSON.stringify(capped.cut)}`);
+        const within = await walk("main", "callees", 2, 2);
+        check("…counting only functions within the depth, and those of a level cut part-way",
+          line(within.tree) === "main[computed_calls_unresolved=2 not_shown=2](a[not_shown=2])" && JSON.stringify(within.cut) === '{"max_nodes":2,"functions_left_out":4}', `${line(within.tree)} ${JSON.stringify(within.cut)}`);
+        const repeats = await walk("main", "callees", 2, 6);
+        check("a cut that drops only repeats is still reported, with no function left out",
+          line(repeats.tree).endsWith("b[not_shown=3], 0x40f000[no_function])") && JSON.stringify(repeats.cut) === '{"max_nodes":6,"functions_left_out":0}', `${line(repeats.tree)} ${JSON.stringify(repeats.cut)}`);
+        const exact = await walk("main", "callees", 5, 10);
+        check("a tree that just fits is not called cut", exact.nodes === 10 && !("cut" in exact), JSON.stringify(exact.cut));
+        check("every match gets its own tree", (await ask({ name: "a", callgraph: { direction: "callees", depth: 1, maxNodes: 2 } })).matches.map((m) => `${m.name}:${m.callgraph.nodes}`).join() === "a:2,main:2,leaf:1,tail:1");
+
+        const plain = (await ask({ name: "main" })).matches[0];
+        const detailed = (await ask({ name: "main", details: true, callgraph: { direction: "callees", depth: 1, maxNodes: 100 } })).matches[0];
+        check("with details, the whole record comes back beside the tree", JSON.stringify(detailed) === JSON.stringify({ ...plain, callgraph: one.matches[0].callgraph }) && plain.pseudocode.includes("void main"), JSON.stringify(detailed));
+        check("without callgraph, the record has the fields it always had",
+          Object.keys(plain).join() === "program,root,name,entry,size,hash,signature,plate_comment,repeatable_comment,calling_convention,noreturn,thunk_of,source,decompile,decompile_error,pseudocode,computed_calls_unresolved,callers,callees,data_refs,disassembly,comments_outside_disassembly", Object.keys(plain).join());
+      } finally {
+        adapter.close();
+      }
+
+      const parsed = callGraphArg("t", { direction: "callers", depth: 3 });
+      check("max_nodes is 100 when absent, and an absent callgraph is absent", JSON.stringify(parsed) === '{"direction":"callers","depth":3,"maxNodes":100}' && callGraphArg("t", undefined) === undefined, JSON.stringify(parsed));
+      for (const [what, value, pattern] of [
+        ["a callgraph that isn't an object", "callees", /'callgraph' must be \{.*\}, got "callees"\./],
+        ["null", null, /'callgraph' must be \{.*\}, got null\./],
+        ["an unknown key", { direction: "callees", depth: 1, maxNodes: 5 }, /unknown key\(s\) "maxNodes", got \{.*"maxNodes":5\}/],
+        ["an unknown direction", { direction: "both", depth: 1 }, /'callgraph\.direction' must be "callees" or "callers", got "both"/],
+        ["a missing depth", { direction: "callees" }, /requires 'depth'.*got \{"direction":"callees"\}/],
+        ["a depth of 0", { direction: "callees", depth: 0 }, /'callgraph\.depth' must be a whole number of at least 1, got 0\./],
+        ["a depth that is text", { direction: "callees", depth: "2" }, /'callgraph\.depth' must be a whole number of at least 1, got "2"/],
+        ["a depth that isn't whole", { direction: "callees", depth: 1.5 }, /'callgraph\.depth' must be a whole number of at least 1, got 1\.5/],
+        ["a max_nodes of 0", { direction: "callees", depth: 1, max_nodes: 0 }, /'callgraph\.max_nodes' must be a whole number of at least 1, got 0\./],
+        ["a null max_nodes", { direction: "callees", depth: 1, max_nodes: null }, /'callgraph\.max_nodes' must be a whole number of at least 1, got null/],
+      ]) {
+        const r = await rejects(() => callGraphArg("t", value), pattern);
+        check(`callgraph: ${what} is an error showing the value`, r.ok, r.detail);
+      }
+    }
 
     console.log("\n-- notes stamped on compiled functions --");
     const { NoteStore } = await import(pathToFileURL(join(root, "dist/notes/store.js")).href);

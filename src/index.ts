@@ -11,7 +11,7 @@ import { NoteStore, type RootsLookup } from "./notes/store.js";
 import { openFunctions } from "./notes/functions.js";
 import { functionRepos, noteWrite, noteSearch, noteGet, noteSupersede, noteQuery, noteSchemas } from "./notes/tools.js";
 import { NOTE_SCHEMAS } from "./notes/schemas.js";
-import { booleanArg, countArg, stringArg } from "./args.js";
+import { booleanArg, callGraphArg, countArg, stringArg } from "./args.js";
 import { COMPARATORS } from "./notes/query.js";
 import { openStore } from "../scripts/plan-store.mjs";
 import {
@@ -274,6 +274,7 @@ const TOOLS = [
       "A compiled function from a Ghidra project's export: its signature, plate comment, decompiled pseudocode, callers, callees, data references, and optionally its disassembly with each instruction's comments (pre, eol, post, repeatable, marked by kind). " +
       "`comments_outside_disassembly` counts comments at instructions the returned disassembly doesn't reach, and `other_comments` lists ones at addresses that are no instruction (a jump table). A repeatable comment is shown only at its own address; set related_comments to also get the comments at the data and functions this one references. " +
       "`hash` identifies the function's code without where it is: it survives a relink or a move, and changes with an instruction, register or constant (null when the export has no instructions for it). Every answer names the program and the root it came from. A function whose pseudocode is absent says why (the export records each decompile failure and timeout), and an export whose Ghidra project has been saved since is answered with a stale caveat — never silently. " +
+      "To trace how code is reached, pass `callgraph`: each match is then only its name, entry and a tree of the functions it calls or is called by, without pseudocode (`details: true` adds the rest back). A node has a marker only where one applies: `seen` (already in the tree, expanded there), `thunk`, `external` (imported; the export has no name for it), `no_function` (the call goes where Ghidra has no function), `not_shown` (how many direct callees or callers depth or max_nodes kept out), and counts of what can't be followed: `computed_calls_unresolved` and `jumps_to_functions` for callees, `calls_outside_functions` and `other_references` for callers. `cut` is there when max_nodes cut the tree. " +
       "stackmap does not run Ghidra: the export is written by ghidra_scripts/StackmapExport.java, run by whoever owns the project.",
     inputSchema: {
       type: "object",
@@ -281,9 +282,21 @@ const TOOLS = [
         ...SCOPE_ARG,
         name: { type: "string", description: "Function name. An exact match ranks first, then names containing it (Ghidra names carry namespaces and templates)." },
         address: { type: "string", description: "Entry address, or any address inside the body, as hex (0x401080). Pass this or 'name', not both." },
-        limit: { type: "number", description: "Max functions per project (default 5; each carries its pseudocode)." },
+        limit: { type: "number", description: "Max functions per project: default 5, each with its pseudocode, or 1 with callgraph, each with its own tree. `total` counts every match." },
         disassembly: { type: "number", description: "Instructions of the body to include, from the entry, each with its comments (default 0 = none)." },
         related_comments: { type: "boolean", description: "Also return the comments (repeatable ones included) at the data and functions this function references, each with its address and kind (default false)." },
+        callgraph: {
+          type: "object",
+          description: "Return the tree of calls from (callees) or to (callers) each matched function, nearest functions first.",
+          properties: {
+            direction: { type: "string", enum: ["callees", "callers"] },
+            depth: { type: "integer", minimum: 1, description: "How many calls to follow from the matched function. Passing through a thunk takes one." },
+            max_nodes: { type: "integer", minimum: 1, description: "Most nodes in one match's tree, the matched function and `seen` repeats included (default 100). The deepest are dropped first, and `cut` says how many functions were left out." },
+          },
+          required: ["direction", "depth"],
+          additionalProperties: false,
+        },
+        details: { type: "boolean", description: "With callgraph: also return each matched function's details (pseudocode, signature, callers, …), as without callgraph (default false). Needed for disassembly and related_comments." },
       },
       additionalProperties: false,
     },
@@ -673,11 +686,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (req.params.name === "stackmap_get_function") {
       const tool = "stackmap_get_function";
       const [name, address] = oneOf(tool, "name", "address");
-      const limit = countArg(tool, "limit", args.limit, 5, 1);
+      const callgraph = callGraphArg(tool, args.callgraph);
+      // A loose name can match several functions, and each tree can be thousands of characters.
+      const limit = countArg(tool, "limit", args.limit, callgraph ? 1 : 5, 1);
       const disassembly = countArg(tool, "disassembly", args.disassembly, 0, 0);
       const relatedComments = booleanArg(tool, "related_comments", args.related_comments, false);
+      const details = booleanArg(tool, "details", args.details, false);
+      if (args.details !== undefined && !callgraph) throw new Error(`${tool}: 'details' goes with 'callgraph'; without it, a function's details are always returned.`);
+      const needsDetails = [disassembly > 0 && "disassembly", relatedComments && "related_comments"].filter(Boolean);
+      if (callgraph && !details && needsDetails.length) {
+        throw new Error(`${tool}: '${needsDetails.join("' and '")}' can't be returned with 'callgraph' alone, which leaves out the functions' details; pass details: true too.`);
+      }
       const results = await acrossScopeAsync(config, scope, (adapter, idx) =>
-        requireCapability(adapter, "functions", idx.name, tool).getFunction({ name, address, limit, context: disassembly, relatedComments }));
+        requireCapability(adapter, "functions", idx.name, tool).getFunction({ name, address, limit, context: disassembly, relatedComments, callgraph, details }));
       return text({ scope: scope.map((s) => s.name), caveats, results });
     }
 

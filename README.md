@@ -274,12 +274,12 @@ Edge flags:
   `tag()` call that puts something in it.
 
 ### `stackmap_get_function`
-`{ name | address, scope?, limit?, disassembly?, related_comments? }` → per project, the matching
-compiled functions from its Ghidra exports: `signature`, `plate_comment`, `pseudocode`, `callers`,
-`callees`, `data_refs`, `computed_calls_unresolved`, and `disassembly` when asked for. Each match names
-its `program` and `root`. `name` matches exactly first, then any name containing it; `address` accepts
-an entry or any address inside a body. A function whose pseudocode is missing carries `decompile` and
-`decompile_error`.
+`{ name | address, scope?, limit?, disassembly?, related_comments?, callgraph?, details? }` → per
+project, the matching compiled functions from its Ghidra exports: `signature`, `plate_comment`,
+`pseudocode`, `callers`, `callees`, `data_refs`, `computed_calls_unresolved`, and `disassembly` when
+asked for. Each match names its `program` and `root`. `name` matches exactly first, then any name
+containing it; `address` accepts an entry or any address inside a body. A function whose pseudocode is
+missing carries `decompile` and `decompile_error`.
 
 `hash` identifies what the function's code does, without where it is: sha256 over its instructions in
 address order, each as its mnemonic and operands.
@@ -300,6 +300,43 @@ Comments are the analyst's own, from the Ghidra project:
 - A repeatable comment is shown only at its own address, never at each place that refers to it. Pass
   `related_comments: true` to also get every comment at the data and functions this one references,
   each with its `address` and `kind`.
+
+To trace how code is reached, pass `callgraph: { direction, depth, max_nodes? }`. `direction` is
+`callees` or `callers`, and `depth` is how many calls to follow. Each match is then only its `program`,
+`root`, `name`, `entry` and tree:
+
+```json
+{ "nodes": 5, "tree": { "name": "load_level", "entry": "0x401000", "callees": [
+  { "name": "open_archive", "entry": "0x402000", "callees": [
+    { "name": "load_level", "entry": "0x401000", "seen": true },
+    { "name": "CreateFileA", "entry": "0x405000", "thunk": true, "not_shown": 1 } ] },
+  { "name": "run_script", "entry": "0x403000", "computed_calls_unresolved": 2 } ] } }
+```
+
+- **Size.** Pseudocode and the rest of the record are left out. `details: true` adds the record back;
+  `disassembly` and `related_comments` need it.
+- **The cap.** `max_nodes` (default 100) counts every node in one match's tree, repeats included, and the
+  deepest are dropped first. `cut: { max_nodes, functions_left_out }` is there when it cut the tree, with
+  the number of functions within `depth` that are nowhere in it. A `name` can match
+  several functions: only the best match's tree comes back unless `limit` asks for more, and `total`
+  counts them all.
+- **What can't be followed is marked.** A node has a marker only where one applies:
+
+| On a node | Meaning |
+|---|---|
+| `seen` | already in the tree (recursion, or reached twice), and expanded there |
+| `not_shown` | this many direct callees or callers aren't listed, because of `depth` or `max_nodes` |
+| `thunk` | what it stands for is followed as its callee, which takes one level |
+| `external` | an imported function; its `name` is null because the export doesn't have it |
+| `no_function` | the call goes to an address where Ghidra has no function |
+| `computed_calls_unresolved` | `callees`: calls through a pointer whose target isn't known |
+| `jumps_to_functions` | `callees`: other functions it jumps to, which may be tail calls, and aren't followed |
+| `calls_outside_functions` | `callers`: calls from code that is in no function |
+| `other_references` | `callers`: jumps and pointers to it from places that aren't its callers, as far as the export's reference list goes; the tree itself doesn't use that list |
+
+A `callers` answer also has a caveat with the number of unresolved pointer calls in the program, since any
+of them could be a caller the tree can't show. A jump through a pointer whose target isn't known, which a
+tail call can be, is not recorded in the export, so nothing marks one.
 
 ### `stackmap_get_type`
 `{ name | path, scope?, limit?, depth? }` → a type's layout: `size`, `align`, `packing`, and `fields`
@@ -804,7 +841,7 @@ npm run cli-test           # every sm subcommand: output, counts, --json, exit c
 npm run config-test        # config resolution, per-entry validation, scope, detection, roots, caching, add-index
 npm run extract-test       # PHP extractors + adapter wiring, including several roots, on inline fixtures
 npm run notes-test         # note store, file format and migration, stamps across roots, typed notes, note_query, the data tokenizer
-npm run ghidra-test        # the export reader, the SQLite index, function hashes and note stamps, staleness, and the adapter, on inline fixtures
+npm run ghidra-test        # the export reader, the SQLite index, function hashes, call graphs, note stamps, staleness, and the adapter, on inline fixtures
 npm run plans-test         # the plan store: config section, validation, nesting, ownership, closing, plan-mode import
 npm run smoke              # every MCP tool over stdio on Laravel fixtures, including scope, aliases, plans, and failure paths
 ```
