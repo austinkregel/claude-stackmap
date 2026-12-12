@@ -431,6 +431,18 @@ of Ghidra's mutators.
   each reference to it (user decision: repeating it wastes tokens). `related_comments: true` on
   `stackmap_get_function` and `stackmap_get_data` is how an agent asks for the comments at what an item
   references, and for data what references it.
+- **A call graph is walked over `call_edges`**, built with the index from three sources: `function_callees`,
+  each thunk and what it stands for, and every instruction's call reference. `function_callees` alone
+  loses calls, because Ghidra's `getCalledFunctions` leaves out a call to an address with no function and
+  a thunk jumps instead of calling. Callers are the same edges backwards, never `refs_to`, which the
+  script reads with `getReferencesTo`.
+  - What can't be followed is a marker on the node it stops at, or a caveat. Don't add a way to stop
+    without one. The one known gap is in the export: it counts unresolved computed calls, but not
+    unresolved computed jumps, which a tail call can be.
+  - `max_nodes` counts every node, `seen` ones included. The walk is breadth-first and goes on past the
+    cap to count what was left out, so that number is exact.
+  - A `callgraph` answer leaves out the function's record unless `details` is true: a popular function's
+    caller list alone is far larger than the tree (530 KB for 4,096 callers, against 7 KB for 100 nodes).
 - **The value is exported whole** and cut per call by `max_bytes`, with the cut reported. Struct and array
   values are rendered from their components, because Ghidra's own rendering of them is empty.
 - **A function's normalized hash** (user decision) is what a note about a function is stamped with: sha256
@@ -449,7 +461,7 @@ of Ghidra's mutators.
   turns it into SQLite beside the export (`<export>.sqlite`). Measured on a 29k-function program: the
   export is 201 MB, `JSON.parse` of it costs 1.2 GB, and the streaming index build costs 6.5 s and
   327 MB (format 2). On a synthetic 1.45M-instruction export, hashing took the build from 4.9 s to 8.2 s
-  and the export from 114 MB to 137 MB. Bump `INDEX_VERSION` (now 4) when the tables change; the index records the export's size and
+  and the export from 114 MB to 137 MB. Bump `INDEX_VERSION` (now 5) when the tables change; the index records the export's size and
   mtime and is rebuilt when either differs.
 - **Staleness is the program's own database file**, the newest `db.<N>.gbf` in the folder that
   `idata/~index.dat` maps its file id to. **Do not compare timestamps across the project:** a read-only
