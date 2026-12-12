@@ -4,7 +4,8 @@
  * config, and calls every tool, checking what comes back, including the failure paths: a project
  * with an alias root, a query scoped to two projects, a duplicate project name, adding a project,
  * typed notes, a notes directory changed mid-session, and a plan-mode import through the real hook chain
- * (the plan-mode-import hook, the plan-identity stamp, the server).
+ * (the plan-mode-import hook, the plan-identity stamp, the server), and plan_resolve_task through the
+ * real plan-identity hook, which looks the user's quote up in a transcript.
  * A second server runs with no config at all. Needs `npm run build`; never reads the real config or
  * notes.
  */
@@ -616,6 +617,33 @@ try {
         check("with one doing task, the hook offers a child import at that task", a.args?.from_task === "t1" && a.context.includes(`child of the active plan "${importedId}" at its doing task t1`), a.context);
         r = await stampedCreate({ ...a.args, title: "Ledger column", deliverable: { kind: "in-place" } });
         check("the import becomes a child of the doing task, and the parent is paused there", r.body?.parent?.plan === importedId && r.body.parent.task === "t1" && r.body?.paused?.id === importedId && r.body.tasks?.[0]?.text === "add the ledger column", r.show);
+
+        console.log("\n-- plan_resolve_task: hook, transcript, server --");
+        {
+          const transcript = join(sandbox, "resolve-session.jsonl");
+          writeFileSync(transcript, [
+            { type: "user", uuid: "typed-1", isSidechain: false, origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text: "yes, mark it as not needed" }] } },
+            { type: "user", uuid: "result-1", isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "skip the changelog" }] } },
+            // The call itself is in the transcript, quote included, before the hook runs.
+            { type: "assistant", uuid: "said-1", isSidechain: false, message: { role: "assistant", content: [{ type: "text", text: "you said drop the changelog" }, { type: "tool_use", id: "y", name: "mcp__plugin_stackmap_stackmap__plan_resolve_task", input: { user_quote: "drop the changelog" } }] } },
+          ].map((x) => JSON.stringify(x) + "\n").join(""));
+          const resolver = { session_id: "resolve-session", cwd: repo, transcript_path: transcript };
+          const own = { ...me, ...resolver };
+          const planId = (await call("plan_create", { ...as(own), title: "Release", deliverable: { kind: "in-place" }, tasks: ["cut the tag", "write the changelog"] })).body?.created;
+          const args = (task, user_quote) => ({ id: planId, tasks: [task], state: "not_needed", reason: "the user said so", user_quote });
+          const hook = (input) => runHook("guard", "plan-identity.mjs", { ...resolver, hook_event_name: "PreToolUse", tool_name: "mcp__plugin_stackmap_stackmap__plan_resolve_task", tool_input: input });
+
+          let h = hook(args("t1", "yes, mark it as not needed"));
+          r = await call("plan_resolve_task", h.out?.hookSpecificOutput?.updatedInput ?? {});
+          check("a quote the user typed passes the hook, and the server resolves the task", h.status === 0 && r.body?.resolved?.join() === "t1" && r.body?.final === "1/2", `${h.raw} ${r.show}`);
+          for (const [where, quote] of [["a tool result", "skip the changelog"], ["Claude's own text and call", "drop the changelog"]]) {
+            h = hook(args("t2", quote));
+            check(`a quote only in ${where} is blocked by the hook, with no input to send on`, h.status === 2 && h.out?.hookSpecificOutput?.permissionDecision === "deny" && h.out.hookSpecificOutput.updatedInput === undefined && /isn't in any of the 1 message\(s\) the user typed/.test(h.raw), h.raw);
+          }
+          const saved = (await call("plan_status", { ...as(own), id: planId })).body?.plan?.tasks;
+          check("the plan records the quote and the message it came from, and the blocked task is untouched",
+            saved?.[0]?.state === "not_needed" && saved[0].resolution?.transcript_uuid === "typed-1" && saved[0].resolution.user_quote === "yes, mark it as not needed" && saved[1]?.state === "todo" && saved[1].resolution === null, JSON.stringify(saved));
+        }
 
         // What an edit sends back is context the agent pays for on every call, so it must not grow with the plan.
         const big = { ...me, session_id: "big-plan" };
