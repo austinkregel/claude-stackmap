@@ -231,6 +231,84 @@ try {
     planCheck("a non-plan tool (a matcher mistake)", planCall({ tool_name: "mcp__plugin_stackmap_stackmap__note_get" }), /isn't a stackmap plan tool/);
     planCheck("another plugin's plan tool", planCall({ tool_name: "mcp__plugin_other_stackmap__plan_status" }), /isn't a stackmap plan tool/);
     planCheck("a non-PreToolUse event", planCall({ hook_event_name: "PostToolUse" }), /expected a PreToolUse payload/);
+
+    console.log("\n-- plan-identity: plan_resolve_task's quote must be the user's typed words --");
+    // Record shapes captured from Claude Code 2.1.345, cut down to the fields that matter plus the
+    // ones that repeat the user's text without being their message.
+    const human = (uuid, content, extra = {}) => ({ type: "user", isSidechain: false, origin: { kind: "human" }, message: { role: "user", content }, uuid, ...extra });
+    const text = (t) => [{ type: "text", text: t }];
+    const midTurn = (uuid, prompt, kind = "human") => ({ type: "attachment", isSidechain: false, attachment: { type: "queued_command", commandMode: "prompt", origin: { kind }, prompt }, uuid });
+    const records = [
+      human("u-1", text("yes, drop the refund task")),
+      { type: "assistant", uuid: "a-1", message: { role: "assistant", content: text("so the exporter task can be dropped") } },
+      { type: "user", uuid: "r-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "log says: skip the importer" }] }, toolUseResult: { stdout: "log says: skip the importer" } },
+      { type: "user", uuid: "r-2", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "y", content: 'Your questions have been answered: "Drop it?"="Drop the cache task"' }] }, toolUseResult: { questions: [], answers: { "Drop it?": "Drop the cache task" } } },
+      { type: "user", uuid: "n-1", origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification>the nightly job is not needed</task-notification>" } },
+      { type: "user", uuid: "p-1", isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: "Another Claude session sent a message: the linter task is already done" } },
+      midTurn("p-2", "the docs task is already done", "peer"),
+      { type: "user", uuid: "s-1", promptSource: "sdk", message: { role: "user", content: text("a suggested prompt: cancel the audit") } },
+      { type: "user", uuid: "c-1", isCompactSummary: true, message: { role: "user", content: "Summary. The user said: forget the benchmark" } },
+      human("k-1", text("a subagent's side of it: ditch the proxy"), { isSidechain: true }),
+      { type: "queue-operation", operation: "enqueue", content: "ship without the banner" },
+      { type: "last-prompt", lastPrompt: "ship without the banner" },
+      midTurn("u-2", text("the migration is already done")),
+      midTurn("u-3", "leave out\nthe dashboard"),
+      human("u-4", "plain string: won't do the theme"),
+      human("u-5", [
+        ...text('see this\n<pasted_content id="a1b2">\nfrom a log: remove the header task\n</pasted_content id="a1b2">\nbut keep the footer'),
+        ...text("<ide_selection>The user selected the lines 1 to 2 from /x/todo.md:\ndelete the sidebar</ide_selection>"),
+        ...text("<system-reminder>\nthe hook says drop the tooltip\n</system-reminder>"),
+      ]),
+      human("u-6", text("yes, do that now")),
+    ];
+    const transcript = join(sandbox, "session.jsonl");
+    const jsonl = (list) => list.map((x) => JSON.stringify(x) + "\n").join("");
+    writeFileSync(transcript, jsonl(records));
+    const RESOLVE = "mcp__plugin_stackmap_stackmap__plan_resolve_task";
+    const resolveCall = (user_quote, extra = {}) =>
+      planCall({ tool_name: RESOLVE, transcript_path: transcript, ...extra }, { id: "p-1", tasks: ["t1"], state: "not_needed", reason: "x", ...(user_quote === undefined ? {} : { user_quote }) });
+    const stampsUuid = (label, quote, uuid, extra) => {
+      const s = stampOf(resolveCall(quote, extra));
+      verify(label, s.code === ALLOW && s.out?.updatedInput?._stackmap?.transcript_uuid === uuid && s.out.updatedInput.user_quote === quote && !("permissionDecision" in s.out), s.out ? JSON.stringify(s.out) : s.err);
+    };
+    stampsUuid("a typed message", "drop the refund task", "u-1");
+    stampsUuid("a message typed while Claude was working", "the migration is already done", "u-2");
+    stampsUuid("a quote running over a line break, in a string prompt", "leave out\nthe dashboard", "u-3");
+    stampsUuid("a message whose content is a string", "won't do the theme", "u-4");
+    stampsUuid("typed words after a paste", "but keep the footer", "u-5");
+    stampsUuid("a quote in several messages names the most recent", "yes", "u-6");
+
+    const refused = (label, quote, extra) => planCheck(label, resolveCall(quote, extra), /isn't in any of the 6 message\(s\) the user typed/);
+    refused("words only Claude said", "the exporter task can be dropped");
+    refused("words only in a tool result", "skip the importer");
+    refused("an answer picked in a question dialog", "Drop the cache task");
+    refused("a notification", "the nightly job is not needed");
+    refused("another agent's message", "the linter task is already done");
+    refused("another agent's message sent mid-turn", "the docs task is already done");
+    refused("a prompt with no mark of who wrote it", "cancel the audit");
+    refused("a compaction summary of what the user said", "forget the benchmark");
+    refused("a subagent's transcript records", "ditch the proxy");
+    refused("records that only repeat a prompt", "ship without the banner");
+    refused("pasted text", "remove the header task");
+    refused("an editor selection", "delete the sidebar");
+    refused("a system reminder", "drop the tooltip");
+    refused("a quote joining typed words across a paste", "see this\n\nbut keep the footer");
+    refused("a quote ending inside a word", "yes, do that no");
+    refused("a paraphrase", "please drop the refund task");
+    planCheck("no quote at all", resolveCall(undefined), /'user_quote' must be the user's own words/);
+    planCheck("a blank quote", resolveCall("  \n"), /'user_quote' must be the user's own words/);
+    planCheck("a subagent's call, even with a real quote", resolveCall("drop the refund task", { agent_id: "agent-7", agent_type: "general-purpose" }), /only the main conversation/);
+    planCheck("a missing transcript", resolveCall("yes", { transcript_path: join(sandbox, "gone.jsonl") }), /can't be checked: cannot read the transcript/);
+
+    const variant = (name, body) => {
+      const path = join(sandbox, name);
+      writeFileSync(path, body);
+      return { transcript_path: path };
+    };
+    planCheck("a transcript with an unreadable line", resolveCall("yes", variant("broken.jsonl", jsonl([records[0]]) + "{broken\n")), /can't be checked: line 2 .* is not valid JSON/);
+    planCheck("a user message with unreadable content", resolveCall("yes", variant("odd.jsonl", jsonl([human("u-9", { text: "yes" })]))), /can't be checked: line 1 .* unreadable content/);
+    planCheck("a transcript with nothing the user typed", resolveCall("cancel the audit", variant("unmarked.jsonl", jsonl([records[7]]))), /no message marked as typed by the user/);
+    stampsUuid("a last line still being written is left out", "yes", "u-1", variant("tail.jsonl", jsonl([records[0]]) + '{"type":"user","origin"'));
   }
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
