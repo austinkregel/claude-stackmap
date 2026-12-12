@@ -225,7 +225,7 @@ try {
   r = stop(UNTESTED, { agent_transcript_path: undefined });
   check("a missing transcript path is surfaced on UNTESTED too", surfacedOnly(r, /no agent_transcript_path/), show(r));
   r = stop(SURVIVED, { agent_transcript_path: join(subagents, "agent-missing.jsonl") });
-  check("an unreadable transcript is surfaced", surfacedOnly(r, /could not be read .*cannot read the agent transcript/), show(r));
+  check("an unreadable transcript is surfaced", surfacedOnly(r, /could not be read .*cannot read the transcript/), show(r));
   path = join(subagents, "agent-broken.jsonl");
   writeFileSync(path, `${JSON.stringify(bash("b1", CMD))}\n{not json\n${JSON.stringify(result("b1", OUT))}\n`);
   r = stop(SURVIVED, { agent_transcript_path: path });
