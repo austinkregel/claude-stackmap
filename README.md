@@ -661,6 +661,9 @@ and hook bypasses.
 - Every path that cannot evaluate a call exits 2: unreadable stdin, malformed JSON, invalid config
   (including a misspelled key), a command the shell would reject, a filter or git subcommand only
   known at runtime, a missing script, no usable node.
+- `guard.mjs` runs `git` to find the branch, and each `commitMessage` `listCommand` to list
+  subcommands. All of those in one call share a 10 s limit, inside the hook's 15 s timeout. Past it the
+  call is blocked, a branch lookup included: an unknown branch may be a protected one.
 - `scripts/guard <script.mjs>` (or `guard.cmd` on Windows) wraps every guardrail and accepts only
   `[a-z0-9-]+.mjs` names.
 - The guards read config through `scripts/hook-config.mjs`, not `dist/`.
