@@ -29,7 +29,13 @@ const run = (script, input, extraEnv = {}) =>
     encoding: "utf8",
     env: { ...env, ...extraEnv },
   });
-const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+// The fixture's git must not pick up your own settings, such as one to sign every commit with your key: they
+// come from your global config and from GIT_* variables, which outrank the repo's own. HOME stays, because the
+// launchers look for node there.
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+gitEnv.GIT_CONFIG_GLOBAL = join(sandbox, "gitconfig");
+writeFileSync(gitEnv.GIT_CONFIG_GLOBAL, "");
+const git = (args, cwd) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
 try {
   console.log("-- hook-open: fails open, visibly --");
